@@ -27,7 +27,7 @@ project owner while this plan was drafted:
 - **T-3 coverage debt is in-plan.** The missing manual-path integration coverage for aggregates,
   `groupBy`, `order`/`limit`, and `SIMILARITY` in view queries is Phase 0 of this plan, not a
   separately-tracked effort — it defines the oracle behavior later phases are tested against.
-- **Delivery model.** Every phase lands on `develop` as one or more PRs, each leaving the tree
+- **Delivery model.** Every phase lands on `jsimnz/feat/incremental-view-maintenence-wip` from one or more worktrees, each leaving the tree
   green with **zero behavior change for non-opted-in views** (NFR-6). Early phases are base
   primitives and small, locally-scoped changes to existing production code; frameworks
   (lifecycle, dependency management) come after the pipeline is proven end-to-end.
@@ -220,6 +220,22 @@ operator lands.
   `schema/collection.go:190-207`, introspection registration `schema/schema.go:106`) plus a
   maintenance-mode field on `client.CollectionVersion` (`client/collection_description.go`) —
   automatically JSON-patchable via `PatchCollection` and introspectable. FR-A1/A2.
+- **Definition-sync trust boundary (FR-H2 — owns the otherwise-unassigned gap):** the new
+  maintenance field must behave under P2P definition sync exactly like `IsMaterialized` — a
+  *local* opt-in a peer never inherits from a remote definition. Two co-located obligations:
+  (1) **Safe-by-omission on the wire, asserted rather than assumed.** The field must NOT be added
+  to `CollectionDefinitionDelta` (`internal/core/crdt/collection_definition.go:25-31`, which today
+  carries only `Priority`/`Name`/`QuerySelect`/`QueryTransform`); add a guard/round-trip test that
+  fails if a future edit ever puts it on the wire. (2) **Explicit normalization on ingestion.**
+  Extend the existing local re-derivation at `internal/db/p2p/sync_col_versions.go:216-218`
+  (`col.IsMaterialized = !query.HasValue()`) to also force the maintenance field to its
+  non-incremental default on every synced version. This is not merely defensive: a synced view
+  already arrives non-materialized, and incremental ⇒ materialized (FR-A2), so a synced view
+  *must* arrive non-incremental or the FR-A2 invariant is violated on the receiving peer — a
+  remote flag must never induce writer-side maintenance without a local opt-in. A peer re-opts-in
+  locally via SDL / `PatchCollection` (which stays local, since the flag is absent from the
+  delta). This keeps the D6 / FR-H2 boundary *owned* rather than an implicit consequence of the
+  field simply not being serialized.
 - **Validators:** new `definitionValidator` funcs appended to the lists in
   `internal/db/definition_validation.go` (templates: `validateCollectionMaterialized`:1168,
   `validateMaterializedHasNoPolicy`:1187): incremental ⇒ materialized (FR-A2), reject Lens
@@ -267,6 +283,11 @@ view type (T-2); freshness tests (write → read with no refresh); per-write-pat
 create/update/delete, filtered ops, upsert, counter-field sources, **P2P merge with
 delivery-order permutations (INV-2), doc-sync, branchable collections** (T-4, simple shapes);
 `rapid` end-to-end property test: random mutation sequences vs oracle recompute (T-1 foundation).
+A **definition-sync** test distinct from the data-path tests above: after
+`SyncCollectionVersions` pulls an incremental view definition from a peer, the receiving node
+holds it non-materialized and non-incremental — no maintainer registered, zero writer-side cost —
+until an explicit local opt-in, and the field is confirmed absent from the wire delta. The
+merge/doc-sync data-path tests do not exercise this boundary (FR-H2).
 
 **Delivers.** FR-A1–A4, A7 (interim no-op), FR-B1–B5, FR-C2 (+C8 stretch), FR-C9 rejections,
 FR-C10 (simple shapes), FR-D1/D2/D5/D8, FR-E1–E3, FR-F1 (v0), FR-H1/H2/H4, T-2; partial NFR-1;
@@ -484,6 +505,7 @@ as the release gate.
 | (b) Backfill/live exactly-once (non-idempotent state) | **P4** designed + proven (build-under-load) → **P6** stressed with real accumulators | watermark-fence protocol; P3 deliberately needs only idempotent state |
 | (c) Disposal in truncate/drop/dematerialize | **P3** interim (truncate prefixes, deletability) → **P4** complete (FR-F5, epoch GC, purge) | prefix-enumeration completeness tests |
 | (d) Hot aggregate-key contention (NFR-2) | **P6** (conflict tests, OQ-5 decision) → **P8** (enforced benchmarks) | benchmark-driven key-schema decision |
+| (e) Definition-sync trust boundary (remote incremental flag forcing local maintenance) | **P3** (owned with the API surface): safe-by-omission guard test on `CollectionDefinitionDelta` + explicit non-incremental normalization at `sync_col_versions.go:216-218` + a definition-sync test | mirror the existing local-opt-in `IsMaterialized` derivation (D6/FR-H2) |
 | OQ-1 | surface **decided** (§0): `@materialized(incremental: true)`, lands in **P3**; `RefreshViews` semantics forced in **P4** | recommendation: no-op success; repair is the explicit API |
 | OQ-2 (lazy Lens migration writes) | investigated in **P2**; enforced by **P3** classifier | conservative rejection if unresolved |
 | OQ-3 (building-state reads) | **P4** | |
