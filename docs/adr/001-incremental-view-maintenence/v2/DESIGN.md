@@ -2,7 +2,7 @@
 
 **Status:** Proposed
 **Date:** 2026-07-09
-**Updated:** 2026-07-13
+**Updated:** 2026-07-14
 **Branch:** `jsimnz/x/ivm-dbsp`
 
 This document is self-contained. It describes the problem, the design, and the
@@ -32,7 +32,7 @@ Constraints that shape the design:
   document state, not from write payloads.
 - Change capture adds bounded O(written documents) work to commit; view
   maintenance itself remains asynchronous. Backend transaction serialization
-  and configured backlog admission can delay or reject a commit (§15).
+  can delay a commit (§15); maintenance never rejects one.
 - When the worker is caught up, maintained rows must exactly equal what
   running the view's query from scratch would produce. `VerifyViews`,
   introduced by this design, checks this invariant, and the incremental-view
@@ -45,18 +45,16 @@ Constraints that shape the design:
 Three parts:
 
 1. **Change capture.** Transactions remember written document identities.
-   Immediately before commit, a short capture gate and backlog reservation
-   stage one small **dirty entry** per document in a tracked source, in the
-   same transaction.
+   Immediately before commit, a short capture gate stages one small **dirty
+   entry** per document in a tracked source, in the same transaction.
 2. **A single background worker.** One goroutine per node owns all view
    state. It drains dirty entries in batches and updates view rows. No locks
    are needed *within view state*; a short write/DDL capture gate closes the
    view-creation race (§8).
 3. **A dataflow executor** (borrowing ideas from DBSP, see §3) that turns
    document changes into view row changes. Each incremental view compiles to
-   a small circuit: per-source ingest pipelines, indexed state (traces),
-   running totals (accumulators), and an assembly step that rebuilds affected
-   output rows.
+   a small circuit: per-source ingest pipelines, indexed state (traces), and
+   an assembly step that rebuilds affected output rows, aggregates included.
 
 ```
   user write txn                      worker goroutine (one per node)
@@ -65,24 +63,26 @@ Three parts:
  │ pre-commit: stage    │  commit    │   read a batch of dirty entries     │
  │  one dirty entry per │───────────▶│   diff each doc against its trace   │
  │  written doc         │  + event   │     → deltas (add/remove entries)   │
- └──────────────────────┘   wakeup   │   update traces and accumulators    │
+ └──────────────────────┘   wakeup   │   update traces                     │
                                      │   find affected output row keys     │
         read path                    │   assemble those rows from traces   │
  ┌──────────────────────┐            │   write rows, advance durable work  │
  │ active: scan stored  │◀───────────│   (bounded atomic commits)          │
- │  rows, apply order/  │    rows    └─────────────────────────────────────┘
- │  limit at serve time │
+ │  rows (query applies │    rows    └─────────────────────────────────────┘
+ │  its own order/limit)│
  │ building: run query  │
- │ degraded: error      │
+ │ degraded: run query  │
  └──────────────────────┘
 ```
 
 Views maintained this way are **eventually consistent**: a write is visible
 after the worker drains its relevant work, not in the writing transaction.
-A new `FlushViews` API is a catch-up barrier for tests and callers that need
-to know all earlier work has landed. It does not make a later query atomic
-with the flush: another write may commit after the barrier returns. Staleness
-is observable through the status API (pending work count, oldest work age).
+A new `FlushViews` API is a catch-up wait for tests and callers that need to
+know all earlier work has landed. It takes no locks and stalls no writers: it
+polls until the selected views are quiescent, bounded by the caller's context.
+It does not make a later query atomic with the flush: another write may
+commit after it returns. Staleness is observable through the status API
+(pending work count, oldest work age).
 
 ---
 
@@ -126,8 +126,8 @@ deliberate narrowings make the executor fit a document database:
    tuples. Any change to an embedded child changes the whole stored parent
    row, so composing fine-grained output deltas buys nothing — the row gets
    rewritten either way. Instead, deltas flow through the linear layer to
-   maintain traces and accumulators, and a final **assembly** step rebuilds
-   each affected output row by reading the traces. This is Feldera's
+   maintain traces, and a final **assembly** step rebuilds each affected
+   output row by reading the traces. This is Feldera's
    aggregate strategy applied to the whole document-shaping layer.
 
 ---
@@ -148,20 +148,16 @@ Plain definitions, used consistently below:
   arrangement per relation edge, keyed by the foreign key; one per grouped
   view, keyed by the group key. Arrangements answer "which rows have this
   key" with one prefix scan.
-- **accumulator** — a per-key exact signed-integer total used for counts and
-  integer sums. It is stored wider than int64 so removal of MinInt64 and
-  transient update order cannot overflow maintenance state.
 - **row key** — the identity of one output row: the root document's ID for
   document-rooted views, the encoded group-key values for grouped views.
   Every row key maps to at most one stored row or evaluation-error outcome.
-- **assembly** — rebuilding one output row from the traces and accumulators,
-  producing a row, a recoverable query-error outcome, or nothing (delete the
-  stored outcome).
+- **assembly** — rebuilding one output row from the traces, producing a row,
+  a recoverable query-error outcome, or nothing (delete the stored outcome).
 - **dirty entry** — one committed write to a tracked source document that the
   worker has not yet processed. Durable, appended in the writer's transaction.
 - **invalidation marker** — durable collection/view-wide rebuild scheduling.
   Truncate writes one before root-store deletes; definition changes and repair
-  use the same bounded dependent-closure protocol.
+  use the same bounded scheduling protocol.
 - **continuation** — durable, cursored work for one document/view transition
   whose affected rows do not fit in one worker transaction.
 - **drain step** — one bounded worker iteration and atomic commit. A step can
@@ -240,11 +236,6 @@ type StateStore interface {
 	Scan(t TraceID, key []byte) Iterator
 	// Apply stages one entry: Add puts the row, Remove deletes it.
 	Apply(t TraceID, e Entry) error
-	// AddTotal stages checked wider add/sub without negating contribution.
-	AddTotal(a AccumulatorID, key []byte, slot int, contribution int64, sign Sign) error
-	// Totals reads an accumulator's slots for one key (zeros if absent).
-	// Returned big.Int values are defensive copies.
-	Totals(a AccumulatorID, key []byte) ([]*big.Int, error)
 }
 ```
 
@@ -260,17 +251,9 @@ type Transform struct {
 // Arrange writes its input delta into a trace (keyed by whatever Key the
 // entries carry) and forwards the delta unchanged for downstream nodes.
 type Arrange struct{ Trace TraceID }
-
-// Total maintains exact wider accumulators per key from deltas. Add/sub is
-// selected by Sign without first negating an int64 contribution. Used for
-// count and integer sums; average reads a count and sum slot at assembly.
-type Total struct {
-	Acc     AccumulatorID
-	Slots   []func(core.Doc) (int64, bool) // contribution per slot; false = row does not contribute
-}
 ```
 
-That is the whole generic executor: two value types, three node types, a
+That is the whole generic executor: two value types, two node types, a
 trace interface, explicit graph edges, and a topological executor. Assembly
 is deliberately *not* a `Node`: it consumes a view-specific affected-row
 work queue and stages row upserts/deletes after the circuit has updated its
@@ -289,9 +272,8 @@ and definition/repair/truncate control paths append invalidations.
 | `/vd/<seq>/<ordinal>` | timestamp, captureGroupID, groupSize, collectionShortID, docShortID, docID | one document in a writer-transaction handoff group (not an after-image) |
 | `/vi/<subjectShortID>/<id>` | reason, timestamp, phase, dependency cursor | truncate/definition/repair invalidation and bounded rebuild scheduling |
 | `/vt/<viewShortID>/<epoch>/<traceID>/<key>/<docShortID>` | docID, encoded projected row | base traces and arrangements; suffix preserves collection scan order |
-| `/va/<viewShortID>/<epoch>/<accID>/<key>` | canonical signed arbitrary-precision slots | exact accumulators |
 | `/vr/<viewShortID>/<epoch>/<rowKey>` | row or evaluation-error record | stored view outcome |
-| `/vw/<viewShortID>/<epoch>/<kind>/<workID>` | chunked transition data + cursors or row key | durable continuation and queued assembly work |
+| `/vw/<viewShortID>/<epoch>/<kind>/<workID>` | affected-row scan cursor or queued row key | durable continuation and queued assembly work |
 | `/vs/<viewShortID>` | state record | lifecycle |
 
 `seq` is a process-monotonic counter, seeded from the maximum pending `/vd`
@@ -301,20 +283,18 @@ IDs, not `seq`, so handing off and deleting a dirty key cannot make restart
 reuse a live work generation. Writers append unique keys and the worker only
 deletes committed inputs it has read.
 
-**Row/outcome record:** a tagged union of
-`{ docShortID uint64, sortValues, fields }` and
+**Row/outcome record:** a tagged union of `{ docShortID uint64, fields }` and
 `{ docShortID uint64, evaluationError: {code, path, typedDetails} }`.
 `docShortID` is the root
 document's compact integer alias and supplies default collection-scan order;
-zero for grouped rows. `sortValues` is the typed tuple for every root order
-dependency, including fields not selected by the user. `fields` and typed
+zero for grouped rows. `fields` and typed
 error details use a deterministic, self-describing codec (one leading version
 byte, then canonical CBOR with explicit value-type tags). Rows are stored fully
 nested — embedded children and aggregate values included — so a read never
 composes anything. `viewState.EvaluationErrors` counts outcome errors. A
-nonzero count makes that view and any view that recursively reads it use direct
-evaluation instead of serving/consuming a partial stored collection; a later
-successful assembly replaces the error with a row.
+nonzero count makes that view use direct evaluation instead of serving a
+partial stored collection; a later successful assembly replaces the error
+with a row.
 
 **State record**, one format version:
 
@@ -353,30 +333,22 @@ Wiring rules, one per query construct:
 | Construct | Wiring |
 |---|---|
 | root collection | base trace keyed by docID; affected row key = the docID itself (or the group key, below) |
-| selected / filtered / ordered / aggregated field | added to that source's projection (see below) |
+| selected / filtered / aggregated field | added to that source's projection (see below) |
 | relation edge (1:1 or 1:N, either direction) | the FK-carrying side gets an arrangement keyed by the FK value; the other side is read from its base trace by docID |
-| `groupBy` | the root's entries are keyed by the encoded group-key values; an arrangement holds members per group; a member-count accumulator decides row existence |
-| `_count` / `_sum` / `_avg` (integer) | accumulator slots per host key, updated at ingest |
-| `_avg` | a count slot and a sum slot; divided at assembly |
-| `_min` / `_max`, float `_sum`/`_avg`, `_group` member arrays | no accumulator — computed at assembly by scanning the arrangement (§10) |
-| root `order` / `limit` / `offset` | validated as a total order, then applied at serve time (§11, §13) |
-| view as source (view over view) | unmodified source views only (§13); stored rows are the source collection and row key doubles as docID |
+| `groupBy` | the root's entries are keyed by the encoded group-key values; an arrangement holds members per group; row existence is decided at assembly by scanning for a contributing member |
+| `_count`, `_sum`, `_avg`, `_min`, `_max`, `_group` member arrays | computed at assembly by scanning the arrangement with the planner's shared fold helpers (§10) |
 
 **Projections.** A source's projection is the union of everything the view
-needs from it: selected fields, fields referenced by any filter or order
-condition, foreign key fields, group-key fields, and aggregate target fields.
-Order dependencies are included even when they are not selected, matching
-the planner's `resolveOrderDependencies`; root values are persisted in the
-row record's hidden `sortValues` tuple. A field outside the projection is
-invisible to the engine, so a write touching only unprojected fields diffs to
-an empty delta and costs nothing past the diff.
+needs from it: selected fields, fields referenced by any filter condition,
+foreign key fields, group-key fields, and aggregate target fields. A field
+outside the projection is invisible to the engine, so a write touching only
+unprojected fields diffs to an empty delta and costs nothing past the diff.
 
 Projection is the leaf of a **dependency closure**, not a substitute for
-relation wiring. A filter or order path through an unselected relation
-synthesizes hidden source roles, relation edges/arrangements, and every FK hop
-exactly as a selected relation would. Assembly builds those hidden relation
-objects before filter matching or `sortValues` extraction, then final
-projection removes them. Thus `Books(filter: {author: {name: ...}}) {title}`
+relation wiring. A filter path through an unselected relation synthesizes
+hidden source roles, relation edges/arrangements, and every FK hop exactly as
+a selected relation would. Assembly builds those hidden relation objects
+before filter matching, then final projection removes them. Thus `Books(filter: {author: {name: ...}}) {title}`
 does not require `author` to be selected, but still has a real author role and
 books-by-author wiring in its plan.
 
@@ -394,11 +366,11 @@ the storage:
   *related* document changed. Since traces keep everything, the engine can
   always re-decide; nothing needs re-scanning collections.
 
-The one exception: grouped views and aggregate accumulators need
-contribution decisions at ingest (a group's member count cannot wait for
-assembly). Those filters are limited to the contributing row's own fields
-and are evaluated at ingest with the same matcher. The classifier (§13)
-enforces the limit.
+Group membership and aggregate contribution filters are evaluated the same
+way, during assembly's arrangement scans, against each projected contributing
+row. They are limited to the contributing row's own fields because the scan
+does not assemble the contributor's relations; the classifier (§13) enforces
+the limit.
 
 **Affected row keys.** Each source role also compiles a resumable *key rule*:
 how a delta at this role maps to affected output row keys. One collection can
@@ -415,16 +387,17 @@ unions their results.
   ever scanned. Each scan exposes a deterministic document-short-ID cursor so
   high fan-out can resume from durable continuation state (§9).
 
-**Fingerprint.** The compiler hashes a canonical, sorted manifest of *every*
-compile input: engine/state/key/row-codec versions; the complete local view
-`client.CollectionVersion` (including stored query and transform); complete
-transitive source `CollectionVersion`s (version/collection IDs, fields,
-relations, indexes, previous versions, and source-view queries); and every
-migration or Lens transform ID on a source path. A source view contributes
-its own fingerprint as well. The state record is compared at startup, on
-reads, and after any definition, index, migration, or active-version change;
-any mismatch triggers a source-to-dependent rebuild (§11). Circuits are not
-persisted.
+**Fingerprint.** The compiler hashes a canonical, sorted manifest of every
+compile input that can affect maintained state: engine/state/key/row-codec
+versions; the complete local view `client.CollectionVersion` (including
+stored query and transform); complete transitive source `CollectionVersion`s
+(version/collection IDs, fields, relations, and previous versions); and every
+migration or Lens transform ID on a source path. Collection indexes are
+deliberately excluded: assembly reads only traces, and with no
+definition-level ordering (§13) an index cannot affect a maintained byte, so
+index changes must not trigger rebuilds. The state record is compared at
+startup, on reads, and after any definition, migration, or active-version
+change; any mismatch triggers a rebuild (§11). Circuits are not persisted.
 
 Compiler skeleton:
 
@@ -450,7 +423,6 @@ type Plan struct {
 	ByCollection map[uint32][]dataflow.SourceID   // bound after compilation
 	Grouped      bool
 	GroupFields  []groupField // name + kind, for key encoding and nil handling
-	Serving      *servingSpec // order/limit/offset, applied at read time
 	Fingerprint  string
 }
 
@@ -483,7 +455,6 @@ Author docs ─ Transform(project: name) ─ Arrange(base: authors-by-docID)
 Book docs   ─ Transform(project: title, published, author_id) ─┬─ Arrange(base: books-by-docID)
                                                                └─ Transform(key: author_id)
                                                                     └─ Arrange(books-by-author)
-                                                                         └─ Total(perAuthor: count all)
 
 affected row keys ────────────────────────────────────────────────────────────▶ Assemble(AuthorView)
                                                                                  → row upserts/deletes
@@ -491,51 +462,27 @@ affected row keys ────────────────────�
 
 The explicit branch and edge map produce three traces: authors base, books
 base, and books-by-author. The book base trace and arrangement hold the same
-projected rows under different keys. The plan also has one accumulator and one
-assembly phase. A grouped view replaces the relation arrangement with one
-keyed by group.
+projected rows under different keys. The plan also has one assembly phase;
+`bookCount` is counted during assembly's scan of books-by-author. A grouped
+view replaces the relation arrangement with one keyed by group.
 
 ---
 
 ## 8. Write-path integration
 
-Two process-local gates have different jobs and a fixed order:
-
-1. `txnAdmissionGate` orders **external transaction lifetimes**. Every explicit
-   or ephemeral user/API transaction takes its read side before constructing
-   the underlying backend transaction and holds it through commit/discard.
-   Worker-private transactions bypass it. Barrier-owned transactions also
-   bypass read acquisition because their caller already owns write.
-   `FlushViews` and `VerifyViews` are root-only entry points that take the write
-   side before constructing any backend transaction and before `captureGate`,
-   so they first wait for already-open transactions and prevent new ones
-   without occupying a LevelDB transaction slot.
-2. `captureGate` orders definition publication against document commit. Its
-   mode is selected once by the shared transaction state below.
-
-The permitted orders are explicit: ordinary external transaction = admission
-read → backend lifetime → commit-time capture; ephemeral direct fallback =
-admission read → sorted source reads → backend; truncate = admission read →
-source write → root-store backend work; worker = source read → backend;
-exclusive barrier = admission write → capture write → sorted source reads →
-worker/read backend work. An already-open direct read uses the nonblocking
-exception described below. Because the barrier waits for whole external
-transactions before taking capture write, it cannot hold capture while waiting
-for a LevelDB slot whose owner is waiting for capture.
-
-Admission is a small writer-fair, context-aware gate rather than a bare
-`sync.RWMutex`: once an exclusive barrier is queued, new external transactions
-do not starve it, and `FlushViews`/`VerifyViews` can abandon acquisition when
-their context is cancelled. Existing transaction holders are never forcibly
-cancelled.
+One process-local gate, `captureGate`, orders definition publication against
+document commit. Ordinary document commits take its read side across the KV
+commit; definition commits that change incremental tracking or compilation
+take the write side. Its mode is selected once by the shared transaction
+state below. `FlushViews` and `VerifyViews` take no gates at all: they wait
+on snapshots of durable work, never on writers (§15).
 
 The write path remembers which documents a transaction wrote and stages dirty
 entries immediately before the underlying KV commit. The set must live on
 `datastore.BasicTxn`, not on `db.Txn`: `ensureContextTxn` creates wrapper
 copies that share the same `*BasicTxn`. The shared extension is
 concurrency-safe and stores `(collection short ID, document short ID, docID)`,
-deduplicating repeated writes to one document. The admission token also lives
-on `BasicTxn`, so wrapper clones cannot release it early.
+deduplicating repeated writes to one document.
 
 `BasicTxn` gains one around-commit coordinator. Unlike the existing
 `OnSuccess` / `OnError` callbacks, which run after the KV commit, it can stage
@@ -549,8 +496,7 @@ definitions/compiled plans.
 txn.RecordDocumentWrite(colShortID, docShortID, docID)
 
 // The one coordinator chooses exactly one gate mode for this BasicTxn.
-// If there are no document writes or compilation changes, it takes no gate;
-// worker-private transactions therefore run while FlushViews holds Write.
+// If there are no document writes or compilation changes, it takes no gate.
 if !txn.HasWrittenDocuments() && !txn.ChangesViewCompilation() {
 	return commitUnderlying()
 }
@@ -565,11 +511,6 @@ if txn.ChangesViewCompilation() {
 defer release() // after commit result and any committed-plan publication
 
 tracked := union(views.Tracked(), txn.TrackedAfterCommit())
-reservation, err := backlog.Reserve(txn.WrittenDocuments(), tracked)
-if err != nil { // retryable client.ErrViewBacklogFull; document writes do not commit
-	return err
-}
-defer reservation.Finish(commitSucceeded)
 
 groupID := newCaptureGroupID() // durable handoff identity, not a source snapshot
 groupSeq := views.NextSeq()
@@ -583,7 +524,7 @@ for ordinal, doc := range captured {
 }
 
 // On success, publish the committed tracked set/plans before releasing the
-// chosen gate. On error, publish nothing and release the reservation.
+// chosen gate. On error, publish nothing.
 ```
 
 The process-local `captureGate` closes the check/commit race. Any definition
@@ -593,8 +534,8 @@ write side across its KV commit and committed tracked-set/plan publication.
 A transaction that mixes definitions and document writes uses that one
 exclusive mode and captures against the union of pre/post-commit tracking; it
 never recursively takes the read side. The same definition transaction stages
-a `/vi` scheduling marker for every compilation closure it invalidates, so
-fallback/rebuild intent is durable before the in-memory plan publication.
+a `/vi` scheduling marker for every view it invalidates, so fallback/rebuild
+intent is durable before the in-memory plan publication.
 The two possible lock orderings prove capture:
 
 - Writer first: its commit finishes before the definition commit, so the
@@ -608,51 +549,45 @@ reads, field comparisons, filters, or CRDT arithmetic on the write path. The
 P2P merge path records the same identities, and the worker later reads merged
 committed state.
 
-The backlog has configurable entry and byte **admission high-watermarks**.
-Admission uses an in-memory reservation counter restored from persisted work
-at startup, so it adds no datastore read to commit. Dirty plus internal work
-at/above the watermark closes user admission with a named retryable error;
-already captured transitions, dependent propagation, truncate control work,
-and repair always retain reserved control-lane capacity and may temporarily
-exceed it. Status distinguishes dirty admission usage from total internal
-work. An admitted put can still push an otherwise near-limit transaction over
-a backend cap; that ordinary commit error is returned.
+The backlog is unbounded. Dirty entries are identity-only and small, so
+sustained input above worker throughput grows durable pending work and
+staleness rather than failing commits. Status reports pending counts, bytes,
+and oldest work age; the operator response to sustained overload is to
+repair, disable, or drop the offending view. A dirty put can still push an
+otherwise near-limit transaction over a backend cap; that ordinary commit
+error is returned.
 
-**Truncate bypass.** `collection.truncate` deliberately clears the context
+**Truncate.** `collection.truncate` deliberately clears the context
 transaction and deletes through root stores, including document-ID mappings,
-so per-document capture cannot observe it. The whole public operation already
-holds `txnAdmissionGate` read. It takes the affected collection's dedicated
-source-invalidation gate write side before opening any root-store/backend
-transaction. Before the first delete it writes a unique
-`/vi/<collectionShortID>/<id>` in `deleting` phase. After the final attempt,
-both success and error paths try to set it to `ready` before releasing the
-invalidation gate and collection lock.
+so per-document capture cannot observe it. It already holds the collection's
+write lock in the existing db lock set (`internal/db/lock`) for its whole
+run, and every normal datastore read takes the matching collection read lock,
+so ordering against readers and the worker needs no new mechanism — a
+direct-fallback read during a truncate blocks exactly like every other query
+does today. Before the first delete, truncate writes a unique
+`/vi/<collectionShortID>/<id>` marker in `deleting` phase. After the final
+attempt, both success and error paths try to set it to `ready` before the
+collection lock is released.
 
-Startup promotion is not the only recovery path. Whenever the worker acquires
-the source-invalidation read side, that acquisition proves no truncate remains
-active; it promotes any leftover `deleting` marker to `ready` before doing
-other source work. This covers a failed ready write in a live process as well
-as a crash. The startup pass applies the same rule before accepting requests.
+Startup promotion is not the only recovery path. Whenever the worker holds a
+collection's read lock, that acquisition proves no truncate remains active;
+it promotes any leftover `deleting` marker to `ready` before doing other
+source work. This covers a failed ready write in a live process as well as a
+crash. The startup pass applies the same rule before accepting requests.
 
-A ready marker is handed to a durable invalidation continuation. It walks the
-dependency graph and increments each dependent view's build epoch/sets
-`rebuilding` in bounded commits, source-to-dependent; the marker remains until
-every dependent has been durably scheduled. Pending invalidation markers make
+A ready marker schedules a rebuild of every view that reads the collection:
+the worker increments each such view's build epoch and sets `rebuilding`;
+with view-over-view rejected (§13), dependents are one level deep, so this is
+a small loop that normally fits one commit, and the marker remains until
+every affected view is durably scheduled. Pending invalidation markers make
 affected reads use direct evaluation even before their individual lifecycle
-record flips. This handles unbounded dependent fan-out and a partially failed
-truncate without enumerating deleted docIDs. Retry emits another marker.
+record flips. This handles a partially failed truncate without enumerating
+deleted docIDs. Retry emits another marker.
 
-Worker scans take source-invalidation read before their backend transaction.
-Direct-fallback reads acquire the whole source closure in sorted short-ID order
-before their backend transaction whenever fallback is known at entry. If an
-explicit or ephemeral read discovers fallback only after its backend
-transaction is open, it cannot reverse that order: it try-acquires the sorted
-set, releases any partial set on failure, and returns retryable
-`client.ErrSourceInvalidating` if a truncate owns write, rather than waiting
-while holding LevelDB's only slot. The caller can close/retry. If it obtains
-the set, it holds it through direct evaluation. The external transaction's
-admission-read token also prevents an exclusive Flush/Verify barrier from
-starting mid-read.
+Blocking on a collection lock is safe on every backend, even while holding
+LevelDB's only transaction slot: `Truncate` opens its backend transaction
+before taking the collection lock, and its deletes bypass transactions
+entirely, so a lock holder never waits on the slot and always finishes.
 
 The worker wakes on database update events (as a signal only — the event bus
 is not durable) and on a ticker that bounds staleness if events are missed
@@ -666,14 +601,14 @@ One goroutine per node owns every mutation of view state: draining, backfill
 scans, rebuild wipes, drops. Activities are interleaved in bounded slices so
 none starves the others.
 
-Each step opens at most one backend transaction at a time and never waits on a
-source/collection lock while one is open. A short discovery snapshot identifies
-candidate collections and closes. The worker then acquires their dedicated
-source-invalidation gates' read sides in sorted short-ID order, opens a new
-snapshot, and revalidates the candidates; the read sides remain held through
-the step's write commit. Truncate takes the write side before backend work
-(§8), so either ordering is safe and no LevelDB slot is held while
-waiting. Read-only and read-write transactions both occupy LevelDB's one slot.
+Each step opens at most one backend transaction at a time. A short discovery
+snapshot identifies candidate collections and closes. The worker then takes
+the candidates' collection read locks in the existing db lock set (owned by a
+step-scoped lock holder, since the lock set releases on transaction close),
+opens a new snapshot, and revalidates the candidates; the locks are held
+through the step's write commit. Blocking on a collection lock is safe even
+while holding a backend slot (§8). Read-only and read-write transactions both
+occupy LevelDB's one slot.
 The processing snapshot gathers state into a staged overlay, is discarded, and
 a put/delete-only transaction commits it. On Badger the empty write-transaction
 read set avoids conflicts with user documents.
@@ -689,44 +624,35 @@ transaction-atomic intermediate view states.
 Completed later transitions may update traces while earlier affected-row work
 remains. Row work is presence-keyed and coalesced by
 `(view, epoch, rowKey)`, so assembly reads the newest complete trace state and
-redundant requests collapse. A transition whose circuit effects span commits
-is different: it is the sole in-flight transition for that view, and assembly
-for that view pauses until its final phase commits. Other views may advance
-independently. The fast path is:
+redundant requests collapse. The fast path is:
 
 1. For every document, run every source role in each dependent plan. Read the
    old projection by `(docID, docShortID)`, read current committed state by
    short ID, and produce at most one remove plus one add per role.
 2. Step the circuit against the snapshot-plus-staged overlay, updating the
-   current build epoch's base traces, arrangements, and exact accumulators.
+   current build epoch's base traces and arrangements.
 3. After the selected transitions are ingested, traverse their affected-row
    rules and queue/coalesce assemblies. Separate rows may commit in different
    chunks, and later transitions may land before a queued row assembles.
-4. A changed successful row or deletion stages an identity-only dependent
-   dirty group in the same worker commit; unchanged rows do not propagate, and
-   evaluation-error outcomes follow §10. Delete source input only when every
-   dependent view/role is complete, durably continued, or terminally abandoned
-   by a newer/degraded epoch.
+4. Delete source input only when every dependent view/role is complete,
+   durably continued, or terminally abandoned by a newer/degraded epoch.
+   Evaluation-error outcomes follow §10.
 
-**Phased transitions and oversized fan-out.** No handoff assumes that all
-trace copies plus old/current projections fit together. If the fast path does
-not fit, the original dirty group remains while the worker writes chunked,
-immutable old/new projection blobs and a small epoch-tagged transition cursor
-in separate bounded commits. It then advances the circuit node-by-node,
-committing each trace/accumulator effect with the phase cursor. A single trace
-value must fit the backend; the descriptor may span keys. Affected-row
-traversal for one source group is not eligible until every document transition
-in that group has completed. Durable cursor handoff retains the group; it does
-not make partially applied circuit state eligible for assembly.
+**Transaction fit and oversized fan-out.** One document transition — its old
+and current projections plus the trace writes they imply — must fit in one
+worker transaction. The batch budget already shrinks a step down to a single
+document; a document whose projected copies alone exceed the backend's
+transaction cap is not maintainable and degrades the view with a reason
+naming the document (see **Errors** below). Affected-row traversal for one
+source group is not eligible until every document transition in that group
+has committed.
 
-The affected traversal then resumes in bounded document-short-ID cursor
-chunks, without materializing the whole fan-out list. Each chunk commits row
-work, any assembled row changes/dependent inputs, and cursor advancement
-together. Later work for the same `(view, source role, docShortID)` waits behind
-the transition, but not behind assembly for unrelated or earlier groups. Thus
-thousands of small affected rows and a transition with several projected
-copies make progress; only one indivisible trace/accumulator value or output
-row over the backend limit is unrepresentable.
+Fan-out is different and fully supported: the affected traversal resumes in
+bounded document-short-ID cursor chunks, without materializing the whole
+fan-out list. Each chunk commits row work, any assembled row changes, and
+cursor advancement together. Thus thousands of small affected rows make
+progress in bounded commits; only an indivisible trace value or output row
+over the backend limit is unrepresentable.
 
 Batch budgets count input entries, staged bytes, and wall time. The worker
 stops at the last complete unit that fits and alternates transition,
@@ -736,9 +662,9 @@ operation can overrun it, so LevelDB transaction hold time is measured and
 reported rather than falsely promised as a hard bound.
 
 **Crash safety and epochs** follow from durable handoff. Input remains until
-its immutable transition data and cursor are durable. Every phase/cursor
-advances only in the commit containing its effects. All trace, accumulator,
-row, and work keys carry `BuildEpoch`. Entering building/rebuilding increments
+its effects and any continuation cursor are durable. A cursor advances only
+in the commit containing its effects. All trace, row, and work keys carry
+`BuildEpoch`. Entering building/rebuilding increments
 the epoch atomically, so old-plan work is unreachable and is garbage-collected
 in batches; it can never run against new traces. A crash before a commit
 changes nothing, and a crash after it resumes from the new cursor.
@@ -749,21 +675,23 @@ committed dirty keys that no future writer reuses, so optimistic conflicts
 with user documents do not occur. LevelDB serializes the transactions instead.
 A user write that lands between worker snapshots belongs to a later step.
 
-**Errors.** A failing step retries with backoff. Legitimate fan-out uses phased
-work and does not degrade the view. Numeric result overflow is a recoverable
-query outcome handled by assembly (§10), not a maintenance failure. A single
-trace/accumulator value or encoded row/outcome above the backend limit, or a
-repeatable internal semantic/codec failure, atomically marks that view
-`degraded`, sets `AbandonedThrough` to the current epoch, and writes a durable
-invalidation marker for its transitive downstream dependents. The terminal
-epoch acknowledges all of the failed view's old work, so shared dirty groups
-can finish for other views. The marker immediately forces dependent reads to
-direct evaluation and suspends their consumption of that source; it does not
-try to backfill through a degraded prerequisite. They can never serve stale
-upstream rows, and Flush on one returns the upstream degraded error instead of
-waiting forever. `RepairViews` consumes the blocked marker, increments the
-failed view's epoch, and schedules a source-to-dependent rebuild of that whole
-downstream closure, relying solely on full backfill rather than abandoned work.
+**Errors.** A failing step retries with backoff. Legitimate fan-out uses
+continuations and does not degrade the view. Numeric result errors are a
+recoverable query outcome handled by assembly (§10), not a maintenance
+failure. A document transition that cannot fit one worker transaction, a
+single trace value or encoded row/outcome above the backend limit, or a
+repeatable internal semantic/codec failure atomically marks that view
+`degraded`, records the reason (naming the document where one applies), and
+sets `AbandonedThrough` to the current epoch. The terminal epoch acknowledges
+all of the failed view's old work, so shared dirty groups can finish for
+other views. A degraded view keeps answering reads by direct evaluation of
+current sources (§11); `FlushViews` on it returns `client.ErrViewDegraded`
+instead of waiting forever. `RepairViews` increments the failed view's epoch
+and schedules a wipe and full backfill, relying solely on backfill rather
+than abandoned work. If the degrade cause is still present — an oversized
+document still projected by an unchanged definition — backfill re-degrades
+with the same reason; the fix is changing the view or the data, and the
+reason says so.
 
 ---
 
@@ -773,85 +701,82 @@ Assembly rebuilds one output row from traces. It is the only place output
 semantics live, and it is deliberately dumb: read state, build the nested
 document, filter, project.
 
-Numeric aggregates have prerequisites outside this package. The normal
-planner must stop folding integer inputs through `float64`: both paths use
-arbitrary-precision signed accumulation, range-check integer `_sum` only at
-the result boundary, and convert the final exact sum/count once for `_avg`.
-`AddTotal` chooses add/sub by sign without negating MinInt64. The planner must
-also standardize document-derived float folds on document-short-ID order.
-Integer cases above 2^53/at MinInt64 and order-sensitive float cases must pass
-differentially before the corresponding `_sum`/`_avg` shapes are enabled.
+Aggregates are computed here, not maintained incrementally: assembly scans
+the host's arrangement in document-short-ID order and folds with the same
+type-specific helpers the query planner uses, extracted to
+`internal/query/semantics`. Parity is by construction — both paths run the
+same fold code over the same values — with one prerequisite: the planner's
+document-derived folds must be standardized on document-short-ID enumeration
+order, since floating-point (and float-folded integer) addition is
+order-sensitive. The planner's move from `float64` folding to checked exact
+integer arithmetic is explicitly *not* a prerequisite; because the helpers
+are shared, both paths change together whenever that lands.
 
-An integer result-boundary overflow is data-dependent and **never degrades the
-view**. Partial backfill or identity-only dirty rereads can temporarily produce
-an out-of-range sum that a later transition brings back into range. Assembly
-stores a typed evaluation-error outcome for that row and acknowledges its work,
-allowing later transitions to proceed and requeue it. Successful reassembly
-replaces the error with the row; the error-count update is atomic with that
-outcome write. A nonzero count makes the view and recursive dependents use
-direct evaluation of current sources, never a partial stored result. If the
-error remains when maintenance is caught up, the exact normal planner returns
-the authoritative aggregate error. During building/rebuilding, reads already
-use that same direct path. `VerifyViews` also inspects the stored outcome and
-compares result-vs-error plus typed error identity, rather than treating
-fallback success as sufficient verification.
+A checked, data-dependent error from a shared fold helper is a recoverable
+query outcome and **never degrades the view**. Assembly stores a typed
+evaluation-error outcome for that row and acknowledges its work, allowing
+later transitions to proceed and requeue it. Successful reassembly replaces
+the error with the row; the error-count update is atomic with that outcome
+write. A nonzero count makes the view use direct evaluation of current
+sources, never a partial stored result. With the current shared helpers no
+accepted v1 shape produces such an error (`float64` folds do not
+overflow-check), so this path is exercised by tests; it becomes live when the
+planner adopts checked exact arithmetic. `VerifyViews` inspects the stored
+outcome and compares result-vs-error plus typed error identity, rather than
+treating fallback success as sufficient verification.
 
-An evaluation-error outcome is not a source document. Entering that outcome
-does not send its payload to dependent circuits; recursive error-count checks
-already force them to direct evaluation. The outcome retains `docShortID`, and
-its later replacement by a row or deletion emits the normal dependent dirty
-identity. Every erroring source row therefore supplies a final transition
-before the last error count can clear, while persistent errors leave no dirty
-group wedged.
+An evaluation-error outcome is not a row. It retains `docShortID`, and its
+later replacement by a row or deletion is an ordinary outcome write;
+persistent errors leave no dirty group wedged.
 
 For a document-rooted view, row key = root docID:
 
 1. Read the root's projected row from its base trace. Absent → the document
-   is gone → delete its stored row or evaluation-error outcome and propagate
-   that identity to dependents. Done.
+   is gone → delete its stored row or evaluation-error outcome. Done.
 2. For each relation edge, attach children: prefix-scan the edge's
    arrangement under the root's key in document-short-ID order and recursively
    attach *their* children. Apply that child selection's own filter before
    adding it to the embedded array. For a to-one edge, prefix-read the unique
    related base-trace entry by logical docID.
-3. Attach aggregate values: integer count/sum/avg from accumulator slots
-   through the shared helper; min/max and float sums/averages by scanning the
-   arrangement with the planner's shared type-specific fold helper. A checked
-   result error stores the recoverable outcome described above.
+3. Attach aggregate values by scanning the edge's arrangement with the
+   planner's shared type-specific fold helper, applying any contribution
+   filter to each projected child during the scan. A checked result error
+   stores the recoverable outcome described above.
 4. Evaluate the root filter (`internal/connor`) against the assembled
    document. Fail → delete the stored row.
-5. Extract the typed root `sortValues` from this fully assembled,
-   pre-projection document. Then project selected output fields, apply aliases,
-   encode, and stage with the root document's short ID.
+5. Project selected output fields, apply aliases, encode, and stage with the
+   root document's short ID.
 
 For a grouped view, row key = encoded group key:
 
-1. Read the group's member-count accumulator. Zero → delete the stored row
-   (empty groups do not exist, matching a from-scratch run of the query).
-2. Build the row: group-key fields (decoded from the row key), aggregates
-   from accumulators or arrangement scans, and the `_group` member array by
-   prefix-scanning the group's arrangement in document-short-ID order and
+1. Scan the group's arrangement for the first member passing the group's
+   row-local filter. None → delete the stored row (empty groups do not
+   exist, matching a from-scratch run of the query).
+2. Build the row: group-key fields (decoded from the row key), aggregates by
+   the same arrangement scan and fold helpers, and the `_group` member array
+   by prefix-scanning the group's arrangement in document-short-ID order and
    applying its member filter, if selected.
 
 Two details here carry the exactness of the whole design:
 
 - **Ordering.** Trace keys end with encoded document short ID, not docID, so
-  unmodified member arrays reproduce a collection scan. Nested order/window
-  modifiers are rejected in v1 (§13). Accepted root ordering is explicitly
-  total by `_docID`; it never depends on whether the planner happened to use
-  a forward or reversed index scan.
-- **Numbers.** Integer count/sum state is exact and wider than the result
-  type; `_sum` range-checks at assembly and stores a recoverable query error on
-  overflow. Floating-point addition remains
-  order-dependent, so float sums/averages are not arrival-order accumulators:
-  assembly scans by document short ID and uses the same fold helper and order
-  as the normal planner.
+  unmodified member arrays reproduce a collection scan. Order/window
+  modifiers are rejected everywhere in a v1 definition (§13); ordering and
+  windowing belong to the reading query, so stored output never depends on
+  whether the planner happened to use a forward or reversed index scan.
+- **Numbers.** Aggregates fold through the planner's own helpers, so numeric
+  behavior — including today's `float64` integer folding — matches direct
+  evaluation exactly. Floating-point addition is order-dependent, so folds
+  are not arrival-order state: assembly scans by document short ID and uses
+  the same fold helper and order as the normal planner.
 
 Cost of assembly, plainly: O(size of the assembled row) reads from
-engine-local traces (sequential prefix scans), plus O(1) accumulator reads.
-A change to one book rewrites its author's whole row — unavoidable, since
-the stored row embeds the books — but the siblings come from one contiguous
-scan, not from collection lookups.
+engine-local traces (sequential prefix scans); aggregate folds ride the same
+scans. An aggregate whose members are not otherwise selected still scans its
+group — O(members) contiguous engine-local reads (§16). A change to one book
+rewrites its author's whole row — unavoidable, since the stored row embeds
+the books — but the siblings come from one contiguous scan, not from
+collection lookups.
 
 ---
 
@@ -890,31 +815,29 @@ drained before the state flips to `active`. Reads before that fall back to
 running the stored query directly, so the view is usable (slowly) while it
 builds.
 
-**Definition change / repair.** A change to any transitive fingerprint input
-triggers rebuild. A durable scheduling record first makes the whole dependency
-closure fall back on read; the worker then flips views to `rebuilding` and
-increments build epochs/resets `EvaluationErrors` in bounded
-source-to-dependent commits. Only after the closure is scheduled does backfill
-run in that order. Old-epoch traces, rows, and work become unreachable per flip
-and are prefix-deleted in bounded GC slices. Reads fall back to direct
-evaluation throughout,
-so nothing serves rows computed under a stale query, source schema, relation,
-index-dependent order plan, migration, or Lens transform. `RepairViews`
-returns only after the worker has durably committed `rebuilding` for the whole
-selected downstream dependent closure; the asynchronous wipe/backfill follows.
-The root-only method commits and closes its small marker transaction before it
-waits for that scheduling acknowledgement; it never waits on the worker while
-holding a user/backend transaction or an admission-read token.
+**Definition change / repair.** A change to any fingerprint input triggers
+rebuild. A durable scheduling record first makes the affected views fall back
+on read; the worker then flips them to `rebuilding` and increments build
+epochs/resets `EvaluationErrors` in bounded commits, and backfill follows.
+Old-epoch traces, rows, and work become unreachable per flip and are
+prefix-deleted in bounded GC slices. Reads fall back to direct evaluation
+throughout, so nothing serves rows computed under a stale query, source
+schema, relation, migration, or Lens transform. `RepairViews` returns only
+after the worker has durably committed `rebuilding` for every selected view;
+the asynchronous wipe/backfill follows. The root-only method commits and
+closes its small marker transaction before it waits for that scheduling
+acknowledgement; it never waits on the worker while holding a user/backend
+transaction.
 
 **Drop.** Set `dropping` (reads now error), remove from the tracked set, then
-prefix-delete every epoch's traces, accumulators, rows, work, and the state
+prefix-delete every epoch's traces, rows, work, and the state
 record last. Runs on the worker, so a drop cannot race a drain step's writes.
 
 **Startup.** One pass over state records: no record → backfill; `building` /
 `rebuilding` → resume (wipe first if rebuilding); `active` → fingerprint
 check, mismatch → rebuild; `degraded` → wait for repair; `dropping` → resume
 the drop; record without a live collection → delete its prefixes. Then seed
-the sequence/backlog counters, discard/sweep non-current-epoch work, and
+the sequence counter, discard/sweep non-current-epoch work, and
 resume current markers/continuations before any view is declared active or
 the worker is reported caught up.
 
@@ -922,21 +845,20 @@ the worker is reported caught up.
 
 | Lifecycle | Read behavior |
 |---|---|
-| `active` (fingerprint matches, no evaluation error in its source closure) | serve stored rows |
-| `active` (evaluation error in this view or an incremental source) | evaluate the full stored-query chain directly |
+| `active` (fingerprint matches, zero evaluation-error count) | serve stored rows |
+| `active` (nonzero evaluation-error count) | evaluate the stored query directly |
 | `active` (fingerprint mismatch — definition changed, worker not caught up) | treat as rebuilding |
 | `building`, `rebuilding` | evaluate the stored query directly |
-| `degraded` | error, with the recorded reason |
+| `degraded` | evaluate the stored query directly; the reason stays in status |
 | `dropping` | error |
 
-Serving scans `/vr/<viewShortID>/<currentEpoch>/`. With no stored root order,
-document-rooted rows sort deterministically by `docShortID`; grouped roots
-sort by encoded group row key. No-order root sequence is not part of the
-correctness contract. With an accepted total root order, the shared comparator
-sorts by persisted typed `sortValues`; the final `_docID` condition makes ties
-impossible. Offset and limit are then applied. Stored rows remain the complete
-result, so maintenance does not depend on window membership. User queries
-*against* the view (their own filters, order, limit) run above this, unchanged.
+Serving scans `/vr/<viewShortID>/<currentEpoch>/`. Document-rooted rows sort
+deterministically by `docShortID`; grouped roots sort by encoded group row
+key. This default sequence is not part of the correctness contract. A
+definition carries no order or windows (§13), so ordering and windowing
+always belong to the reading query: user queries *against* the view (their
+own filters, order, limit) run above this, unchanged, over the complete
+stored rows.
 
 ---
 
@@ -970,23 +892,24 @@ View short ID 12. Existing data: author `A1` ("Ann"), books `B1`
 definition. The worker finds no state record for view 12, writes
 `{building, fingerprint: f0, epoch: 1}`, and compiles the plan: Author base trace
 (projection: name), Book base trace and books-by-author arrangement
-(projection: title, published, author_id), a per-author accumulator with one
-slot (count of books — the `_count` target has no filter, so every book
-contributes), and the assembly plan. Book's `published` filter and the
-`bookCount` are wired per §7.
+(projection: title, published, author_id), and the assembly plan. `bookCount`
+is counted at assembly by scanning books-by-author (the `_count` target has
+no filter, so every book contributes). Book's `published` filter is wired per
+§7.
 
 **2. Backfill.** Scan Authors: `A1` diffs against an empty base trace →
 delta `Add(key=A1, doc=A1, short=sid(A1), {name: Ann})` → base trace write
 `/vt/12/1/authors/A1/sid(A1) = {docID: A1, row: ...}`; affected row keys
 `{A1}`. Scan Books: `B1` → base trace + arrangement write
 `/vt/12/1/books-by-author/A1/sid(B1) = {docID: B1, row: {title: Go,
-published: true, author_id: A1}}` + accumulator `/va/12/1/perAuthor/A1 = [1]`;
-affected `{A1}`. Same for `B2` (accumulator → `[2]`). Assembly of `A1`
+published: true, author_id: A1}}`;
+affected `{A1}`. Same for `B2`. Assembly of `A1`
 (coalesced once per batch): root row from the base trace; scan
 `/vt/12/1/books-by-author/A1/*` → B1, B2 in document-short-ID order; the `published`
-filter keeps B1 and drops B2 from the embedded array; `bookCount` reads the
-accumulator → 2 (the count has no filter, matching what the query returns);
-row stored at `/vr/12/1/A1 = {docShortID: sid(A1), sortValues: [], fields: {name: Ann, books:
+filter keeps B1 and drops B2 from the embedded array; `bookCount` counts the
+same scan → 2 (the count has no filter, so B2 contributes even though the
+array drops it, matching what the query returns);
+row stored at `/vr/12/1/A1 = {docShortID: sid(A1), fields: {name: Ann, books:
 [{title: Go}], bookCount: 2}}`. Cursors reach the end → state record flips
 to `{active}`.
 
@@ -998,8 +921,7 @@ no joins.
 transaction writes the document and appends
 `/vd/1042/0 → (t, group=g7, size=1, collection=8, sid(B2), B2)`. The
 worker wakes, diffs B2 against its base trace: `Remove(A1, B2, old)`,
-`Add(A1, B2, new)`. Circuit: arrangement entry for `(A1, B2)` replaced;
-accumulator contribution unchanged (1 → 1, count slot has no filter).
+`Add(A1, B2, new)`. Circuit: arrangement entry for `(A1, B2)` replaced.
 Affected keys from the key rule: old FK A1, new FK A1 → `{A1}`. Assembly of
 A1: now both books pass the `published` filter → new row `{name: Ann, books:
 [{title: Go}, {title: Drafts}], bookCount: 2}` → differs from stored →
@@ -1008,7 +930,7 @@ staged. One fast-path commit updates arrangement/base/row and deletes
 
 **5. A re-pointed foreign key.** B2's author changes to A2. Diff:
 `Remove(key=A1, B2, old)`, `Add(key=A2, B2, new)` — the key rule yields
-`{A1, A2}`. Accumulators: A1 −1, A2 +1. Assembly rebuilds both rows: A1
+`{A1, A2}`. Assembly rebuilds both rows: A1
 loses the book from its array and count; A2 (assembled for the first time)
 gets a row if author A2 exists in the Author base trace — if A2 doesn't
 exist yet, assembly finds no root row and stores nothing; when A2 is later
@@ -1041,25 +963,19 @@ Accepted:
 | field selection, aliases, `_docID` | projection at ingest, shaping at assembly |
 | filters, including on relation fields | evaluated at assembly on the assembled row via `internal/connor` |
 | relation trees, 1:1 and 1:N, any nesting depth | one arrangement per edge (FK side, keyed by FK); assembly attaches recursively |
-| `groupBy` on scalar fields (nil group values form their own group) | root arranged by encoded group key; member-count accumulator |
-| `_count`, integer `_sum` / `_avg` (root or grouped) | exact wider accumulators after the integer planner prerequisite in §10 |
-| `_min`, `_max`, float `_sum` / `_avg`, `_group` arrays | arrangement scan after the float fold-order prerequisite in §10 |
-| aggregates over related children (`_count(books: {...})`) with filters on the child's own fields | accumulator per host key; contribution filter at ingest |
-| root `order` on a document-rooted view whose final resolved condition is `_docID` | hidden sort tuple + shared comparator at serve time; `_docID` makes the order total |
-| root `limit` / `offset` with the total order above | serve time after sorting the complete stored result |
-| a view reading an unmodified incremental document-rooted view | source rows feed the dependent as dirty entries; source has no stored root order/window |
+| `groupBy` on scalar fields (nil group values form their own group) | root arranged by encoded group key; row existence decided by scanning members at assembly |
+| `_count`, `_sum`, `_avg`, `_min`, `_max`, `_group` arrays (root or grouped, integer or float) | arrangement scan at assembly with the planner's shared fold helpers, after the fold-order standardization in §10 |
+| aggregates over related children (`_count(books: {...})`) with filters on the child's own fields | contribution filter applied to each projected child during the assembly scan |
 
 Rejected, with the reason:
 
 | Shape | Why |
 |---|---|
-| root order not ending in `_docID`; limit/offset without such an order | planner tie order depends on physical scan/index direction; requiring an explicit unique final key removes that dependency |
-| `order`/`limit`/`offset` on any non-root relation or `_group` member selection | assembly does not implement nested selection windows in v1; these are supported by ordinary views, so this is an intentional scope reduction |
-| `order`/`limit`/`offset` on a grouped root | grouped rows have no document identity for the required total order |
+| `order`, `limit`, or `offset` anywhere in the definition — root, nested, or grouped | the same clauses in the reading query operate on the same complete stored rows with identical semantics; definition-level support is deferred (§16) |
 | relations selected inside a grouped view | group rows have no root document to attach them to (matches what views support today) |
-| aggregate contribution filters over the contributor's relations | the contribution decision must be makeable from the child row at ingest; lift later if needed |
+| aggregate contribution filters over the contributor's relations | the contribution decision is made against the projected child row during the assembly scan, which does not assemble the child's relations; lift later if needed |
 | aggregate targets with their own `limit`/`offset`/`order` (`_count(books: {limit: 5})`) | the result depends on a nested window not maintained in v1 |
-| a view reading a grouped, ordered, limited, or offset incremental view | recursive from-scratch evaluation observes the source's order/window, while this design propagates its complete stored row set; later support must materialize and propagate window membership changes |
+| any view as a source of an incremental view | incremental view-over-view is deferred (§16); a non-materialized or manual materialized view over an incremental view covers composition today |
 | `_version`, CID/docID time-travel targets, `showDeleted` | historical state is not maintained |
 | Lens-transformed views, `_similarity` | deferred; both are per-row transforms that fit assembly, but neither is in scope for the first version |
 | sources protected by document-level access policies | maintenance runs without a user identity; a maintained row set cannot vary per reader |
@@ -1074,9 +990,9 @@ For an active, non-degraded view, five invariants carry the design:
    include a dirty entry; truncate persists a collection invalidation before
    any bypass delete begins.
 2. **Durable handoff.** Capture-group input is deleted only after every
-   view/role is complete, durably phased/continued, or covered by a durable
+   view/role is complete, durably continued, or covered by a durable
    terminal abandoned epoch. A work cursor advances only in the commit
-   containing its phase/output effect.
+   containing its output effect.
 3. **No lost affected key.** Every current-epoch trace transition retains
    group/continuation work until its affected-key traversal and assemblies
    complete. Incrementing epoch supersedes it only together with a full
@@ -1087,34 +1003,33 @@ For an active, non-degraded view, five invariants carry the design:
    dirty identity then produces an empty delta. Once caught up, every base
    trace therefore matches current source state.
 5. **Assembly is deterministic.** For accepted query shapes,
-   `assemble(traces, accumulators, rowKey)` uses the same filters, encodings,
-   numeric helpers, checked evaluation errors, and explicit ordering contract
-   as direct evaluation.
+   `assemble(traces, rowKey)` uses the same filters, encodings, shared fold
+   helpers, checked evaluation errors, and explicit document-short-ID
+   ordering contract as direct evaluation.
 
 Convergence argument, short form: when an active view is caught up, capture
 (1) has delivered every normal change and every truncate has forced a rebuild.
 Durable handoff and affected-key closure (2, 3) mean there is no ingested
 transition whose row work remains. Base traces therefore match current source
-projections (4), and accumulators are exactly the fold of those transitions.
-Every affected row has run deterministic assembly (5), so neither a stored row
-nor stored evaluation error can mismatch direct evaluation. Crashes and
+projections (4). Every affected row has run deterministic assembly (5), so
+neither a stored row nor stored evaluation error can mismatch direct
+evaluation. Crashes and
 duplicate delivery do not change the argument because queue advancement is
 atomic and re-diffing an absorbed state is empty.
 
-**The residual risk is semantic, not mechanical:** assembly plus the ingest
-contribution logic is a second implementation of the query's meaning, and it
-must match the query planner exactly — filter edge cases, nil handling,
-numeric typing, array ordering, average division. Three mitigations, all
-mandatory:
+**The residual risk is semantic, not mechanical:** assembly is a second
+implementation of the query's meaning, and it must match the query planner
+exactly — filter edge cases, nil handling, numeric typing, array ordering,
+average division. Three mitigations, all mandatory:
 
 - Reuse the planner's own building blocks wherever one exists: the filter
   matcher (`internal/connor`), the field-value encoding package, the scalar
-  coercion helpers.
+  coercion helpers, and the aggregate fold helpers
+  (`internal/query/semantics`).
 - `VerifyViews`: evaluates the view from scratch through the normal query path
-  without modifying state. It compares the root sequence only for an accepted
-  explicit total order; otherwise roots are a multiset because no-order query
-  sequence is unspecified. Nested arrays remain order-sensitive. Run it in
-  every integration test after a flush.
+  without modifying state. Roots compare as a multiset (definitions carry no
+  order, and no-order query sequence is unspecified); nested arrays remain
+  order-sensitive. Run it in every integration test after a flush.
 - A differential property test from day one: random mutation sequences
   against randomly generated accepted view shapes; after every flush,
   verify. This test is the design's real safety net and is not optional.
@@ -1135,41 +1050,40 @@ Written plainly for users:
   assembly chunks. Transaction-atomic intermediate visibility is not promised;
   the view converges whenever the worker catches up.
 - Lag is visible: dirty/continuation/row-work counts and bytes, oldest work
-  age, build progress, admission-high-watermark usage, and the durable
-  committed-step counter.
-- `FlushViews(ctx)` is an explicit exclusive barrier. It first takes
-  `txnAdmissionGate` write, which waits for every earlier external transaction
-  to close and prevents new ones without holding a backend slot. It then takes
-  capture write and the selected prerequisite closure's source-invalidation
-  read gates in sorted short-ID order, asks the worker to reconcile
-  definitions/missing state, and holds them until the selected views plus all
-  recursively upstream incremental source views are caught up. Thus
-  AddView/Repair followed immediately by Flush cannot observe an empty queue
-  before build scheduling, and truncate cannot land after the final check but
-  before return. The context bounds the wait; degraded selected/prerequisite
-  views return an error. Ordinary transactions wait behind this explicit
-  barrier.
-- `VerifyViews` uses the same exclusive barrier, then evaluates the direct
-  query and incremental serving path in one datastore read snapshot while
-  holding the selected upstream prerequisite closure's source-invalidation
-  read gates.
-  That snapshot also confirms matching lifecycle/fingerprint and no pending
-  work throughout that upstream prerequisite closure, returning
-  `client.ErrViewsNotCaughtUp` if the check fails, so a concurrent commit
-  cannot create a false success or mismatch.
-- Sustained input above worker throughput grows total work. Once the admission
-  high-watermark is reached, a tracked-source commit fails before commit with
-  retryable `client.ErrViewBacklogFull`; captured/control work is never
-  dropped and may temporarily exceed the watermark while draining.
+  age, build progress, and the durable committed-step counter.
+- `FlushViews(ctx)` takes no locks and stalls no writers. It asks the worker
+  to reconcile committed definitions and missing state first, so AddView or
+  Repair followed immediately by Flush cannot observe an empty queue before
+  build scheduling. It then polls read snapshots until the selected views
+  show no pending work — no dirty entry, invalidation marker, continuation,
+  queued assembly, or build/rebuild scan. A commit stages its dirty entries
+  atomically, so a snapshot can never see a document change without its
+  pending work. Under sustained concurrent writes the quiescent point may
+  never arrive; the context bounds the wait, and work committed after Flush
+  returns is not covered. Degraded selected views return
+  `client.ErrViewDegraded`.
+- `VerifyViews` evaluates the direct query and the incremental serving path
+  in one datastore read snapshot. That snapshot also confirms matching
+  lifecycle/fingerprint and no pending work for the selected views, returning
+  retryable `client.ErrViewsNotCaughtUp` if the check fails, so a concurrent
+  commit cannot create a false success or mismatch — and no writer is ever
+  blocked.
+- The backlog is unbounded and durable. Sustained input above worker
+  throughput grows pending work and staleness rather than failing commits;
+  status makes the growth visible, and the operator response is repair,
+  disable, or drop.
 - On concurrent backends, capture adds the short read-side gate plus blind
   dirty puts. On LevelDB, every worker read or write transaction temporarily
   occupies the backend's only transaction slot and therefore blocks user
   transactions. Entry/byte slices are hard bounds; wall time is a soft target
   because one backend operation can overrun it. Status and benchmarks report
   observed hold times.
-- Backlog alone leaves an active view readable and stale. Only a repeatable
-  internal correctness/encoding failure degrades it; data-dependent aggregate
-  errors and building/rebuilding views use direct evaluation.
+- Backlog alone leaves an active view readable and stale. Only an oversized
+  indivisible unit (a document transition, trace value, or encoded row above
+  the backend transaction limits) or a repeatable internal
+  correctness/encoding failure degrades a view — and a degraded view still
+  answers by direct evaluation; data-dependent aggregate errors and
+  building/rebuilding views use the same direct path.
 
 ---
 
@@ -1181,16 +1095,17 @@ is ever hit.
 1. **Signs are ±1, state is presence-keyed.** No general weights, no
    weight-merge compaction. Ceiling: query features that merge row identity
    (DISTINCT-like) need real Z-set weights back in the delta and trace types.
-2. **Output-selection filters evaluate at assembly.** Root/nested output
-   filters retain non-matching trace rows and assembly discards them. Group
-   membership and accumulator contribution filters are the explicit row-local
-   ingest exception (§7). This costs storage but keeps relation-field filters
-   on the shared matcher. Ceiling: additional provably row-local ingest
-   pre-filters as pure optimizations.
-3. **Min/max, float aggregates, and member arrays scan the arrangement.**
-   No ordered-by-value traces, no incremental extremum tracking. O(group)
-   per affected key, from a contiguous engine-local scan. Ceiling: a
-   value-ordered trace per extremum spec if profiling demands it.
+2. **All filters evaluate at assembly.** Traces retain non-matching rows and
+   assembly discards them; group membership and aggregate contribution are
+   decided during assembly's scans too, so no filter runs at ingest anywhere.
+   This costs storage but keeps every filter on the shared matcher. Ceiling:
+   provably row-local ingest pre-filters as pure optimizations.
+3. **All aggregates scan the arrangement at assembly.** No accumulators, no
+   ordered-by-value traces, no incremental extremum tracking. O(group) per
+   affected key, from a contiguous engine-local scan folded with the
+   planner's shared helpers. Ceiling: exact accumulators for count/sum hot
+   paths, and a value-ordered trace per extremum spec, if profiling demands
+   them.
 4. **Per-view traces; no sharing.** Two views over the same collection store
    two projections. Sharing would need reference counting on drops. Ceiling:
    share base traces keyed by (collection, projection hash).
@@ -1200,13 +1115,29 @@ is ever hit.
    owner) — never concurrent writers to one view's state.
 6. **Backfill restarts are coarse.** The per-source cursor resumes scan
    position; everything else re-runs idempotently. No finer checkpointing.
-7. **Dependent views converge one drain later** (their entries are appended
-   by the step that changed the source rows). `FlushViews` loops until all
-   relevant work is empty, so tests never see the gap. Cyclic view definitions
-   are rejected at creation.
+7. **No incremental view-over-view.** The classifier rejects a view as a
+   source; a non-materialized or manual materialized view over an
+   incremental view covers composition. Ceiling: dependent-dirty propagation
+   — source-row changes feeding a dependent view's input queue — plus the
+   upstream/downstream closure rules for Flush, Verify, and Repair.
 8. **No sync mode.** Every incremental view is asynchronous. A per-view
    synchronous mode (maintained inside the writer's transaction) is possible
    in principle but reintroduces write-path coupling; it is out of scope.
+9. **One document transition fits one worker transaction.** A document whose
+   projected copies exceed the backend transaction cap degrades the view
+   with a reason naming it. Ceiling: phased transitions — chunked projection
+   blobs and per-node cursors — if real deployments project multi-megabyte
+   documents into views.
+10. **Definitions carry no order or windows.** Reading queries order and
+    window the complete stored rows with identical semantics. Ceiling:
+    definition-level root order/limit via persisted sort tuples and a shared
+    comparator at serve time; collection indexes rejoin the fingerprint in
+    the same change.
+11. **No admission control and no exclusive barrier.** The backlog is
+    unbounded; Flush and Verify never stall writers. Ceilings: watermark
+    admission with a retryable commit error if unbounded growth proves real;
+    an opt-in exclusive flush barrier if a terminating flush under sustained
+    write load is ever required.
 
 ---
 
@@ -1215,9 +1146,9 @@ is ever hit.
 ```
 internal/dataflow/        generic executor — no GQL, no collections
     delta.go              Sign, Entry, Delta, consolidation
-    trace.go              StateStore, trace/accumulator access, staging
+    trace.go              StateStore, trace access, staging
     circuit.go            Node, Circuit, topological Step
-    nodes.go              Transform, Arrange, Total
+    nodes.go              Transform, Arrange
 internal/views/           the view engine — GQL-aware
     compile.go            request.Select → Plan (circuit, key rules, fingerprint)
     classify.go           accepted shapes + rejection reasons
@@ -1225,19 +1156,17 @@ internal/views/           the view engine — GQL-aware
     engine.go             worker loop, drain step, flush, status counters
     work.go               dirty dispatch, continuations, row-work cursors
     lifecycle.go          backfill, rebuild, drop, startup
-    rows.go               row codec, dirty/trace/accumulator/row/state helpers
+    rows.go               row codec, dirty/trace/row/state helpers
     errors.go
 internal/keys/
     datastore_views.go    the seven key families (§6)
 internal/query/semantics/
-    compare.go            shared typed ordering (extracted from db/base)
-    aggregate.go          exact integer and deterministic float folds
+    aggregate.go          shared aggregate fold helpers, deterministic order
 internal/datastore/
-    txn.go                external transaction admission, shared written-doc
-                          state, and around-commit hook
+    txn.go                shared written-doc state and around-commit hook
 internal/planner/
-    view_incremental.go   serving node: row scan + serve-time order/limit,
-                          lifecycle and fingerprint dispatch
+    view_incremental.go   serving node: row scan, lifecycle and fingerprint
+                          dispatch
 internal/db/
     views.go              wiring: engine construction and start/stop, the
                           capture gate + commit-time append, definition-
@@ -1253,8 +1182,8 @@ Dependency rule: `internal/dataflow` imports only the standard library and
 and views. `internal/views` imports `client`, `client/request`, `dataflow`,
 `internal/core`, `internal/keys`, `internal/connor`, and query semantics —
 never planner or db. The db layer injects document reads, short-ID binding,
-and collection scans; the planner imports `internal/views` only for row codec
-and serving spec. The planner already knows how to evaluate a non-materialized
+and collection scans; the planner imports `internal/views` only for the row
+codec and serving metadata. The planner already knows how to evaluate a non-materialized
 view directly. Lifecycle fallback, forced direct evaluation of an incremental
 materialized view, and `VerifyViews` are new db/planner integration work.
 
@@ -1272,20 +1201,18 @@ materialized view, and `VerifyViews` are new db/planner integration work.
 - Existing `RefreshViews` remains for manual materialized views and returns
   no-op success for incremental ones.
 - New `ListViewStatus` reports name/version, lifecycle/reason, fingerprint,
-  classifier reason, all pending work counts/bytes and oldest age, backlog
-  admission-high-watermark usage, recoverable evaluation-error count, durable
-  step count, and build progress.
-- New `VerifyViews` takes the exclusive flush barrier, evaluates direct and
-  incremental paths in one read snapshot without modifying view state, and
-  reports row/nested-value mismatches using §14's ordered-or-multiset rule.
+  classifier reason, all pending work counts/bytes and oldest age,
+  recoverable evaluation-error count, durable step count, and build
+  progress.
+- New `VerifyViews` evaluates direct and incremental paths in one read
+  snapshot without modifying view state (returning retryable
+  `client.ErrViewsNotCaughtUp` when that snapshot shows pending work), and
+  reports row/nested-value mismatches using §14's multiset-root rule.
 - New `RepairViews` schedules wipe + backfill and returns after scheduling;
   "scheduled" means the rebuilding lifecycle is already durable for each
-  selected view and its transitive downstream dependents. Callers use
-  `FlushViews` to wait for the rebuild itself.
-- New `FlushViews` takes the exclusive transaction-admission/capture barrier
-  and blocks until caught up, including recursively upstream incremental source
-  views, or context cancellation. It returns immediately for a degraded
-  prerequisite.
+  selected view. Callers use `FlushViews` to wait for the rebuild itself.
+- New `FlushViews` waits, lock-free, until the selected views are caught up
+  or the context ends. It returns immediately for a degraded selected view.
 
 The four new global worker APIs belong on root-only `client.TxnStore`, not
 `client.Store`: `client.Txn` embeds `Store`, and waiting for or controlling the
@@ -1305,14 +1232,6 @@ inactive versions; an explicit `VersionID` selects that exact version even if
 inactive, matching `GetCollections`. `CollectionName`, `CollectionID`, and
 `CollectionSetID` retain their existing meanings. Selecting a stored manual
 view for Flush/Verify/Repair returns `client.ErrViewNotIncremental`.
-
-Closure direction is part of the contract. Flush and Verify expand each
-selected view **upstream** through incremental view sources, because those
-prerequisites can still produce changes for the selection. Repair expands
-**downstream** through views that consume a selected view, because rebuilding a
-source invalidates every dependent. Neither direction silently broadens the
-set of `ViewStatus` or `ViewVerification` result records returned to the
-caller; closure-only views affect waiting/error state, not result selection.
 
 ```go
 // In client/options.
@@ -1344,7 +1263,6 @@ type ViewStatus struct {
 	Fingerprint      string            `json:"fingerprint,omitempty"`
 	ClassifierReason string            `json:"classifierReason,omitempty"`
 	Pending          ViewPendingWork   `json:"pending"`
-	Backlog          ViewBacklogUsage  `json:"backlog"`
 	EvaluationErrors uint64            `json:"evaluationErrors"`
 	StepCount        uint64            `json:"stepCount"`
 	Build            ViewBuildProgress `json:"build"`
@@ -1353,17 +1271,11 @@ type ViewStatus struct {
 type ViewPendingWork struct {
 	Dirty           uint64 `json:"dirty"`
 	Invalidations   uint64 `json:"invalidations"`
-	Transitions     uint64 `json:"transitions"`
+	Continuations   uint64 `json:"continuations"`
 	Assemblies      uint64 `json:"assemblies"`
 	Scans           uint64 `json:"scans"`
 	Bytes           uint64 `json:"bytes"`
 	OldestUnixMilli int64  `json:"oldestUnixMilli"` // zero means none
-}
-type ViewBacklogUsage struct {
-	Entries            uint64 `json:"entries"`
-	EntryHighWatermark uint64 `json:"entryHighWatermark"`
-	Bytes              uint64 `json:"bytes"`
-	ByteHighWatermark  uint64 `json:"byteHighWatermark"`
 }
 type ViewBuildProgress struct {
 	SourcesDone  uint64 `json:"sourcesDone"`
@@ -1401,13 +1313,10 @@ type ViewVerification struct {
 
 Lifecycle/type/error strings are stable machine-readable codes; new result
 fields are additive. Semantic row/error mismatches are verification results,
-not transport errors. Public sentinel errors include retryable
-`client.ErrViewBacklogFull` and `client.ErrSourceInvalidating`, plus
-`client.ErrViewDegraded`, `client.ErrViewsNotCaughtUp`, and
-`client.ErrViewNotIncremental`. HTTP maps backlog admission to 429 and
-source-invalidation/lifecycle/selection conflicts to 409, preserving a
-machine-readable error code; context cancellation uses the existing timeout
-mapping.
+not transport errors. Public sentinel errors are `client.ErrViewDegraded`,
+retryable `client.ErrViewsNotCaughtUp`, and `client.ErrViewNotIncremental`.
+HTTP maps lifecycle/selection conflicts to 409, preserving a machine-readable
+error code; context cancellation uses the existing timeout mapping.
 
 ---
 
@@ -1425,14 +1334,11 @@ Called out so they are scoped, not discovered:
    rows exactly as the planner would — this adapter is where filter-parity
    bugs would live, so it gets targeted differential tests.
 3. **Ordering contract.** Trace suffixes use encoded document short IDs and
-   values retain docIDs. Root sort dependencies are hidden projection fields
-   persisted as typed tuples. The classifier requires an explicit final
-   `_docID`, so accepted ordering never inherits an index scan's forward or
-   reverse short-ID tie order. Tests cover selected and unselected order
-   fields; no-order roots compare as multisets while nested arrays retain
-   document-short-ID order.
+   values retain docIDs. Definitions carry no order (§13), so roots always
+   compare as multisets while nested arrays retain document-short-ID order;
+   assembly and the planner fold aggregates in that same order (§10).
 4. **Projection unions.** The compiler must collect every selected, filtered,
-   ordered, FK, group, and aggregate-target field for every source role;
+   FK, group, and aggregate-target field for every source role;
    relation paths also synthesize hidden roles/edges, not just leaf fields.
    A test derives the dependency closure independently and compares it.
 5. **Self-relations.** A collection can appear as several sources of one view
@@ -1440,30 +1346,32 @@ Called out so they are scoped, not discovered:
    runs every role's diff and resumable affected-key rule.
 6. **Transaction budgets, groups, and continuation.** Entry/byte budgets are
    hard; wall time is measured as a soft target. Writer groups are durable
-   handoff units, not after-images; row work coalesces across groups. Old/current
-   projection blobs, circuit nodes, invalidation fan-out, and affected-row
-   scans all advance in epoch-tagged phases; only one indivisible
-   trace/accumulator value or encoded row/outcome can degrade a view. Crash
-   tests stop after every phase.
+   handoff units, not after-images; row work coalesces across groups.
+   Affected-row scans advance in epoch-tagged cursor chunks. A document
+   transition must fit one worker transaction; one that cannot — or one
+   indivisible trace value or encoded row/outcome over the backend limit —
+   degrades the view with a reason naming the culprit. Crash tests stop
+   after every commit boundary.
 7. **Capture, truncate, and hygiene.** Implement shared `BasicTxn` written-doc
    state and one mode-selecting around-commit coordinator, including mixed
-   definition/document transactions. Add transaction-lifetime admission,
-   capture-group IDs, admission high-watermarks/control reserve, random work
-   IDs, and startup counter recovery. Truncate tests cover deleting/ready
-   promotion after both crash and live ready-write failure, direct-read
-   try-lock behavior, and batched dependent invalidation after docID mappings
-   disappear.
-8. **Aggregate parity prerequisite.** Replace planner float64 integer folding
-   with shared arbitrary-precision accumulation/result conversion. Test
-   MinInt64 removal, values above 2^53, partial backfills and sequential writes
-   whose intermediate exact sum is out of result range but final sum is valid,
-   persistent final overflow, nils, and evaluation-error recovery. Standardize
-   document float fold order/helper and cover float32/float64 rounding.
+   definition/document transactions. Add capture-group IDs, random work IDs,
+   and startup sequence-counter recovery. Truncate tests cover deleting/ready
+   promotion after both crash and live ready-write failure, reader blocking
+   on the collection lock during truncate, and dependent invalidation after
+   docID mappings disappear.
+8. **Aggregate parity.** Extract the planner's fold helpers into
+   `internal/query/semantics` and standardize document-derived fold order on
+   document short ID in both paths. Differential tests cover float32/float64
+   rounding, nils, empty groups, and filtered contributions. The planner's
+   move to checked exact integer arithmetic is independent follow-up work;
+   because the helpers are shared, views inherit it when it lands (§10).
 9. **Fingerprint manifest.** Canonically serialize all transitive compile
-   inputs and format versions. Tests change only a source field/relation,
-   index, active version, migration, or transform and require mismatch plus
-   source-to-dependent epoch rebuild. Crash tests prove old-epoch work never
-   executes and degraded epochs do not retain shared dirty groups.
+   inputs and format versions, excluding collection indexes. Tests change
+   only a source field/relation, active version, migration, or transform and
+   require mismatch plus epoch rebuild; an index-only change must *not*
+   change the fingerprint or trigger a rebuild. Crash tests prove old-epoch
+   work never executes and degraded epochs do not retain shared dirty
+   groups.
 10. **Public plumbing.** Extend the GraphQL directive schema/parser and local
     `client.CollectionVersion` persistence; add root `TxnStore` methods,
     options/results/errors, regenerated mocks, HTTP handlers/client and error
@@ -1475,13 +1383,12 @@ Called out so they are scoped, not discovered:
     shapes, and flushes before assertions. Add deterministic tests for both
     capture-gate orderings and mixed exclusive commits, writes through a cloned
     transaction followed by owner commit, identity rereads that absorb later
-    writes, immediate Add/Repair→Flush barriers, snapshot-consistent Verify
-    under concurrent writers, degraded/evaluation-error source closures, synced
-    view local enable, windowed-source rejection, and checked-in property-test
-    seeds.
-12. **Backend tests and benchmarks.** Verify LevelDB user transactions wait
-    without lock-order deadlock, explicit direct reads fail fast during
-    truncate, Flush fences truncate, and soft-target overruns are reported.
-    Benchmark capture gate + dirty puts, admission, phased
-    transition/continuation throughput, fan-out, backfill, and serve latency
-    on each backend.
+    writes, immediate Add/Repair→Flush reconciliation, snapshot-consistent
+    Verify under concurrent writers, degraded-view fallback reads and
+    evaluation-error recovery, synced view local enable, view-source
+    rejection, and checked-in property-test seeds.
+12. **Backend tests and benchmarks.** Verify user transactions block without
+    lock-order deadlock on a truncating collection on every backend, Flush
+    covers all work committed before it was called, and soft-target overruns
+    are reported. Benchmark capture gate + dirty puts, drain and continuation
+    throughput, fan-out, backfill, and serve latency on each backend.
