@@ -15,16 +15,15 @@ package planner
 // aggregates in.
 
 import (
-	"reflect"
 	"time"
 
 	"github.com/sourcenetwork/immutable"
-	"github.com/sourcenetwork/immutable/enumerable"
 
 	"github.com/sourcenetwork/defradb/client/request"
 	"github.com/sourcenetwork/defradb/internal/core"
 	"github.com/sourcenetwork/defradb/internal/keys"
 	"github.com/sourcenetwork/defradb/internal/planner/mapper"
+	"github.com/sourcenetwork/defradb/internal/query/semantics"
 )
 
 type countNode struct {
@@ -135,70 +134,61 @@ func (n *countNode) Next() (bool, error) {
 		}
 
 		n.currentValue = n.plan.Value()
-		// Can just scan for now, can be replaced later by something fancier if needed
 		var count int
-		for _, source := range n.aggregateMapping {
+		for index := range n.aggregateMapping {
+			source := &n.aggregateMapping[index]
 			property := n.currentValue.Fields[source.Index]
-			v := reflect.ValueOf(property)
-			switch v.Kind() {
-			// v.Len will panic if v is not one of these types, we don't want it to panic
-			case reflect.Array, reflect.Chan, reflect.Map, reflect.Slice, reflect.String:
-				if source.Filter == nil && source.Limit == nil {
-					count = count + v.Len()
-				} else {
-					var arrayCount int
-					var err error
-					switch array := property.(type) {
-					case []core.Doc:
-						arrayCount = countDocs(array)
-
-					case []bool:
-						arrayCount, err = countItems(array, source.Filter, source.Limit)
-
-					case []immutable.Option[bool]:
-						arrayCount, err = countItems(array, source.Filter, source.Limit)
-
-					case []int64:
-						arrayCount, err = countItems(array, source.Filter, source.Limit)
-
-					case []immutable.Option[int64]:
-						arrayCount, err = countItems(array, source.Filter, source.Limit)
-
-					case []float32:
-						arrayCount, err = countItems(array, source.Filter, source.Limit)
-
-					case []immutable.Option[float32]:
-						arrayCount, err = countItems(array, source.Filter, source.Limit)
-
-					case []float64:
-						arrayCount, err = countItems(array, source.Filter, source.Limit)
-
-					case []immutable.Option[float64]:
-						arrayCount, err = countItems(array, source.Filter, source.Limit)
-
-					case []string:
-						arrayCount, err = countItems(array, source.Filter, source.Limit)
-
-					case []immutable.Option[string]:
-						arrayCount, err = countItems(array, source.Filter, source.Limit)
-
-					case []time.Time:
-						arrayCount, err = countItems(array, source.Filter, source.Limit)
-
-					case []immutable.Option[time.Time]:
-						arrayCount, err = countItems(array, source.Filter, source.Limit)
-					}
-					if err != nil {
-						return false, err
-					}
-					count += arrayCount
-				}
-
-			// Performing count on a scalar value may seem pointless, but this is neecessary because
-			// count is a dependency of average. So we need to handle this case.
-			case reflect.Int, reflect.Int64, reflect.Uint64, reflect.Float32, reflect.Float64, reflect.Bool:
-				count += 1
+			if source.Filter == nil && source.Limit == nil {
+				count += semantics.CountValue(property)
+				continue
 			}
+
+			var values semantics.Values
+			switch array := property.(type) {
+			case []core.Doc:
+				count += semantics.CountDocs(array)
+				continue
+			case []bool:
+				values = itemValues(array, source, func(a, b bool) bool { return !a && b })
+			case []immutable.Option[bool]:
+				values = itemValues(array, source, func(a, b immutable.Option[bool]) bool {
+					return !a.HasValue() || (b.HasValue() && !a.Value() && b.Value())
+				})
+			case []int64:
+				values = itemValues(array, source, lessN[int64])
+			case []immutable.Option[int64]:
+				values = itemValues(array, source, lessO[int64])
+			case []float32:
+				values = itemValues(array, source, lessN[float32])
+			case []immutable.Option[float32]:
+				values = itemValues(array, source, lessO[float32])
+			case []float64:
+				values = itemValues(array, source, lessN[float64])
+			case []immutable.Option[float64]:
+				values = itemValues(array, source, lessO[float64])
+			case []string:
+				values = itemValues(array, source, func(a, b string) bool { return a < b })
+			case []immutable.Option[string]:
+				values = itemValues(array, source, func(a, b immutable.Option[string]) bool {
+					return !a.HasValue() || (b.HasValue() && a.Value() < b.Value())
+				})
+			case []time.Time:
+				values = itemValues(array, source, func(a, b time.Time) bool { return a.Before(b) })
+			case []immutable.Option[time.Time]:
+				values = itemValues(array, source, func(a, b immutable.Option[time.Time]) bool {
+					return !a.HasValue() || (b.HasValue() && a.Value().Before(b.Value()))
+				})
+			case int, int64, uint64, float32, float64, bool:
+				count++
+				continue
+			default:
+				continue
+			}
+			arrayCount, err := semantics.Count(values)
+			if err != nil {
+				return false, err
+			}
+			count += arrayCount
 		}
 
 		n.currentValue.Fields[n.virtualFieldIndex] = count
@@ -212,41 +202,6 @@ func (n *countNode) Next() (bool, error) {
 		}
 		return true, nil
 	}
-}
-
-// countDocs counts the number of documents in a slice, skipping over hidden items
-// (a grouping mechanic). Docs should be counted with this function to avoid applying
-// offsets twice (once in the select, then once here).
-func countDocs(docs []core.Doc) int {
-	count := 0
-	for _, doc := range docs {
-		if !doc.Hidden {
-			count += 1
-		}
-	}
-
-	return count
-}
-
-func countItems[T any](source []T, filter *mapper.Filter, limit *mapper.Limit) (int, error) {
-	items := enumerable.New(source)
-	if filter != nil {
-		items = enumerable.Where(items, func(item T) (bool, error) {
-			return mapper.RunFilter(item, filter)
-		})
-	}
-
-	if limit != nil {
-		items = enumerable.Skip(items, limit.Offset)
-		items = enumerable.Take(items, limit.Limit)
-	}
-
-	count := 0
-	err := enumerable.OnEach(items, func() {
-		count += 1
-	})
-
-	return count, err
 }
 
 func (n *countNode) SetPlan(p planNode) { n.plan = p }

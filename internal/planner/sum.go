@@ -19,6 +19,7 @@ import (
 	"github.com/sourcenetwork/defradb/internal/core"
 	"github.com/sourcenetwork/defradb/internal/keys"
 	"github.com/sourcenetwork/defradb/internal/planner/mapper"
+	"github.com/sourcenetwork/defradb/internal/query/semantics"
 )
 
 type sumNode struct {
@@ -246,134 +247,46 @@ func (n *sumNode) Next() (bool, error) {
 
 		n.currentValue = n.plan.Value()
 
-		sum := float64(0)
-
-		for _, source := range n.aggregateMapping {
-			child := n.currentValue.Fields[source.Index]
-			var collectionSum float64
-			var err error
-			switch childCollection := child.(type) {
-			case float64, float32, int64, int:
-				switch v := childCollection.(type) {
-				case float64:
-					collectionSum += v
-				case float32:
-					collectionSum += float64(v)
-				case int64:
-					collectionSum = float64(v)
-				case int:
-					collectionSum = float64(v)
-				default:
-					collectionSum += 0
-				}
-
-			case []core.Doc:
-				collectionSum = reduceDocs(childCollection, 0, func(childItem core.Doc, value float64) float64 {
-					childProperty := childItem.Fields[source.ChildTarget.Index]
-					switch v := childProperty.(type) {
-					case int:
-						return value + float64(v)
-					case int64:
-						return value + float64(v)
-					case uint64:
-						return value + float64(v)
-					case float32:
-						return value + float64(v)
-					case float64:
-						return value + v
-					default:
-						return value + 0
-					}
-				})
-			case []int64:
-				collectionSum, err = reduceItems(
-					childCollection,
-					&source,
-					lessN[int64],
-					0,
-					func(childItem int64, value float64) float64 {
-						return value + float64(childItem)
-					},
-				)
-
-			case []immutable.Option[int64]:
-				collectionSum, err = reduceItems(
-					childCollection,
-					&source,
-					lessO[int64],
-					0,
-					func(childItem immutable.Option[int64], value float64) float64 {
-						if !childItem.HasValue() {
-							return value + 0
-						}
-						return value + float64(childItem.Value())
-					},
-				)
-			case []float32:
-				var tempSum float32
-				tempSum, err = reduceItems(
-					childCollection,
-					&source,
-					lessN[float32],
-					0,
-					func(childItem float32, value float32) float32 {
-						return value + childItem
-					},
-				)
-				collectionSum = float64(tempSum)
-			case []immutable.Option[float32]:
-				var tempSum float32
-				tempSum, err = reduceItems(
-					childCollection,
-					&source,
-					lessO[float32],
-					0,
-					func(childItem immutable.Option[float32], value float32) float32 {
-						if !childItem.HasValue() {
-							return value + 0
-						}
-						return value + childItem.Value()
-					},
-				)
-				collectionSum = float64(tempSum)
-			case []float64:
-				collectionSum, err = reduceItems(
-					childCollection,
-					&source,
-					lessN[float64],
-					0,
-					func(childItem float64, value float64) float64 {
-						return value + childItem
-					},
-				)
-
-			case []immutable.Option[float64]:
-				collectionSum, err = reduceItems(
-					childCollection,
-					&source,
-					lessO[float64],
-					0,
-					func(childItem immutable.Option[float64], value float64) float64 {
-						if !childItem.HasValue() {
-							return value + 0
-						}
-						return value + childItem.Value()
-					},
-				)
-			}
-			if err != nil {
-				return false, err
-			}
-			sum += collectionSum
-		}
-
-		var typedSum any
+		resultKind := semantics.ResultInt64
 		if n.isFloat {
-			typedSum = sum
-		} else {
-			typedSum = int64(sum)
+			resultKind = semantics.ResultFloat64
 		}
-		n.currentValue.Fields[n.virtualFieldIndex] = typedSum
+		sources := make([]semantics.NumericSource, 0, len(n.aggregateMapping))
+		for index := range n.aggregateMapping {
+			source := &n.aggregateMapping[index]
+			numericSource := semantics.NumericSource{
+				Values:      emptyValues,
+				Accumulator: semantics.AccumulatorFloat64,
+				Result:      resultKind,
+			}
+			switch childCollection := n.currentValue.Fields[source.Index].(type) {
+			case float64, float32, int64, int:
+				numericSource.Values = singleValue(childCollection)
+			case []core.Doc:
+				numericSource.Values = n.p.docValues(childCollection, source, source.ChildTarget.Index)
+			case []int64:
+				numericSource.Values = itemValues(childCollection, source, lessN[int64])
+			case []immutable.Option[int64]:
+				numericSource.Values = itemValues(childCollection, source, lessO[int64])
+			case []float32:
+				numericSource.Accumulator = semantics.AccumulatorFloat32
+				numericSource.Values = itemValues(childCollection, source, lessN[float32])
+			case []immutable.Option[float32]:
+				numericSource.Accumulator = semantics.AccumulatorFloat32
+				numericSource.Values = itemValues(childCollection, source, lessO[float32])
+			case []float64:
+				numericSource.Values = itemValues(childCollection, source, lessN[float64])
+			case []immutable.Option[float64]:
+				numericSource.Values = itemValues(childCollection, source, lessO[float64])
+			}
+			sources = append(sources, numericSource)
+		}
+
+		sum, err := semantics.Sum(sources...)
+		if err != nil {
+			return false, err
+		}
+		n.currentValue.Fields[n.virtualFieldIndex] = sum
 		passes, err := mapper.RunFilter(n.currentValue, n.aggregateFilter)
 		if err != nil {
 			return false, err

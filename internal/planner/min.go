@@ -11,14 +11,11 @@
 package planner
 
 import (
-	"math/big"
-
-	"github.com/sourcenetwork/immutable"
-
 	"github.com/sourcenetwork/defradb/client/request"
 	"github.com/sourcenetwork/defradb/internal/core"
 	"github.com/sourcenetwork/defradb/internal/keys"
 	"github.com/sourcenetwork/defradb/internal/planner/mapper"
+	"github.com/sourcenetwork/defradb/internal/query/semantics"
 )
 
 type minNode struct {
@@ -133,154 +130,25 @@ func (n *minNode) Next() (bool, error) {
 		}
 		n.currentValue = n.plan.Value()
 
-		var min *big.Float
-		isFloat := false
-
-		for _, source := range n.aggregateMapping {
-			child := n.currentValue.Fields[source.Index]
-			var collectionMin *big.Float
-			var err error
-			switch childCollection := child.(type) {
-			case float64, float32, int64, int:
-				var res *big.Float
-				switch v := childCollection.(type) {
-				case int:
-					res = big.NewFloat(float64(v))
-				case int64:
-					res = big.NewFloat(float64(v))
-				case float32:
-					res = big.NewFloat(float64(v))
-				case float64:
-					res = big.NewFloat(v)
-				default:
-					continue
-				}
-				if min == nil || res.Cmp(min) < 0 {
-					min = res
-					isTargetFloat, err := n.p.isValueFloat(n.parent, &source)
-					if err != nil {
-						return false, err
-					}
-					isFloat = isTargetFloat
-				}
-
-			case []core.Doc:
-				collectionMin = reduceDocs(
-					childCollection,
-					nil,
-					func(childItem core.Doc, value *big.Float) *big.Float {
-						childProperty := childItem.Fields[source.ChildTarget.Index]
-						res := &big.Float{}
-						switch v := childProperty.(type) {
-						case int:
-							res = res.SetInt64(int64(v))
-						case int64:
-							res = res.SetInt64(v)
-						case uint64:
-							res = res.SetUint64(v)
-						case float32:
-							res = res.SetFloat64(float64(v))
-						case float64:
-							res = res.SetFloat64(v)
-						default:
-							return value
-						}
-						if value == nil || res.Cmp(value) < 0 {
-							return res
-						}
-						return value
-					},
-				)
-
-			case []int64:
-				collectionMin, err = reduceItems(
-					childCollection,
-					&source,
-					lessN[int64],
-					nil,
-					func(childItem int64, value *big.Float) *big.Float {
-						res := (&big.Float{}).SetInt64(childItem)
-						if value == nil || res.Cmp(value) < 0 {
-							return res
-						}
-						return value
-					},
-				)
-
-			case []immutable.Option[int64]:
-				collectionMin, err = reduceItems(
-					childCollection,
-					&source,
-					lessO[int64],
-					nil,
-					func(childItem immutable.Option[int64], value *big.Float) *big.Float {
-						if !childItem.HasValue() {
-							return value
-						}
-						res := (&big.Float{}).SetInt64(childItem.Value())
-						if value == nil || res.Cmp(value) < 0 {
-							return res
-						}
-						return value
-					},
-				)
-
-			case []float64:
-				collectionMin, err = reduceItems(
-					childCollection,
-					&source,
-					lessN[float64],
-					nil,
-					func(childItem float64, value *big.Float) *big.Float {
-						res := big.NewFloat(childItem)
-						if value == nil || res.Cmp(value) < 0 {
-							return res
-						}
-						return value
-					},
-				)
-
-			case []immutable.Option[float64]:
-				collectionMin, err = reduceItems(
-					childCollection,
-					&source,
-					lessO[float64],
-					nil,
-					func(childItem immutable.Option[float64], value *big.Float) *big.Float {
-						if !childItem.HasValue() {
-							return value
-						}
-						res := big.NewFloat(childItem.Value())
-						if value == nil || res.Cmp(value) < 0 {
-							return res
-						}
-						return value
-					},
-				)
-			}
+		sources := make([]semantics.NumericSource, 0, len(n.aggregateMapping))
+		for index := range n.aggregateMapping {
+			source, supported, err := n.p.extremeNumericSource(
+				n.currentValue,
+				n.parent,
+				&n.aggregateMapping[index],
+			)
 			if err != nil {
 				return false, err
 			}
-			if collectionMin == nil || (min != nil && collectionMin.Cmp(min) >= 0) {
-				continue
+			if supported {
+				sources = append(sources, source)
 			}
-			isTargetFloat, err := n.p.isValueFloat(n.parent, &source)
-			if err != nil {
-				return false, err
-			}
-			isFloat = isTargetFloat
-			min = collectionMin
 		}
-
-		if min == nil {
-			n.currentValue.Fields[n.virtualFieldIndex] = nil
-		} else if isFloat {
-			res, _ := min.Float64()
-			n.currentValue.Fields[n.virtualFieldIndex] = res
-		} else {
-			res, _ := min.Int64()
-			n.currentValue.Fields[n.virtualFieldIndex] = res
+		minimum, err := semantics.Min(sources...)
+		if err != nil {
+			return false, err
 		}
+		n.currentValue.Fields[n.virtualFieldIndex] = minimum
 
 		passes, err := mapper.RunFilter(n.currentValue, n.aggregateFilter)
 		if err != nil {

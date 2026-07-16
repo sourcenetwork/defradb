@@ -11,10 +11,10 @@
 package planner
 
 import (
-	"github.com/sourcenetwork/defradb/client"
 	"github.com/sourcenetwork/defradb/client/request"
 	"github.com/sourcenetwork/defradb/internal/keys"
 	"github.com/sourcenetwork/defradb/internal/planner/mapper"
+	"github.com/sourcenetwork/defradb/internal/query/semantics"
 )
 
 type averageNode struct {
@@ -85,44 +85,16 @@ func (n *averageNode) Next() (bool, error) {
 
 		n.currentValue = n.plan.Value()
 
-		countProp := n.currentValue.Fields[n.countFieldIndex]
-		if countProp == nil {
-			n.currentValue.Fields[n.virtualFieldIndex] = float64(0)
+		average, empty, err := semantics.Average(
+			n.currentValue.Fields[n.sumFieldIndex],
+			n.currentValue.Fields[n.countFieldIndex],
+		)
+		if err != nil {
+			return false, err
+		}
+		n.currentValue.Fields[n.virtualFieldIndex] = average
+		if empty {
 			return true, nil
-		}
-
-		var count float64
-		switch v := countProp.(type) {
-		case int:
-			count = float64(v)
-		case int64:
-			count = float64(v)
-		case float64:
-			count = v
-		default:
-			return false, client.NewErrUnexpectedType[float64]("count", countProp)
-		}
-
-		if count == 0 {
-			n.currentValue.Fields[n.virtualFieldIndex] = float64(0)
-			return true, nil
-		}
-
-		sumProp := n.currentValue.Fields[n.sumFieldIndex]
-		if sumProp == nil {
-			n.currentValue.Fields[n.virtualFieldIndex] = float64(0)
-			return true, nil
-		}
-
-		switch sum := sumProp.(type) {
-		case float64:
-			n.currentValue.Fields[n.virtualFieldIndex] = sum / count
-		case int64:
-			n.currentValue.Fields[n.virtualFieldIndex] = float64(sum) / count
-		case int:
-			n.currentValue.Fields[n.virtualFieldIndex] = float64(sum) / count
-		default:
-			return false, client.NewErrUnhandledType("sum", sumProp)
 		}
 
 		passes, err := mapper.RunFilter(n.currentValue, n.aggregateFilter)
