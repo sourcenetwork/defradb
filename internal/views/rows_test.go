@@ -23,21 +23,28 @@ import (
 	"github.com/sourcenetwork/immutable"
 )
 
-func TestRowOutcomeRowRoundTrip(t *testing.T) {
+func requireValue[T any](t *testing.T, value any) T {
+	t.Helper()
+	typed, ok := value.(T)
+	require.True(t, ok)
+	return typed
+}
+
+func typedTestDoc(t *testing.T) core.Doc {
+	t.Helper()
 	timestamp := time.Date(2026, time.July, 16, 12, 34, 56, 789123456, time.UTC)
 	jsonValue, err := client.NewJSON(map[string]any{
 		"z": []any{true, nil, float64(2.5)},
 		"a": "first",
 	})
 	require.NoError(t, err)
-
 	nested := core.Doc{
 		Hidden:              true,
 		Fields:              core.DocFields{"nested", int64(-7)},
 		Status:              client.Deleted,
 		CollectionVersionID: "nested-version",
 	}
-	row := core.Doc{
+	return core.Doc{
 		Hidden: true,
 		Fields: core.DocFields{
 			nil,
@@ -74,6 +81,10 @@ func TestRowOutcomeRowRoundTrip(t *testing.T) {
 		Status:              client.Deleted,
 		CollectionVersionID: "root-version",
 	}
+}
+
+func TestRowOutcomeRowRoundTrip(t *testing.T) {
+	row := typedTestDoc(t)
 
 	encoded, err := EncodeRowOutcome(RowOutcome{DocShortID: 42, Row: &row})
 	require.NoError(t, err)
@@ -100,7 +111,7 @@ func TestRowOutcomeRowRoundTrip(t *testing.T) {
 	require.Equal(t, row.Fields[:11], decoded.Row.Fields[:11])
 	decodedJSON, ok := decoded.Row.Fields[11].(client.JSON)
 	require.True(t, ok)
-	require.Equal(t, jsonValue.Unwrap(), decodedJSON.Unwrap())
+	require.Equal(t, requireValue[client.JSON](t, row.Fields[11]).Unwrap(), decodedJSON.Unwrap())
 	require.Equal(t, row.Fields[12:], decoded.Row.Fields[12:])
 }
 
@@ -366,6 +377,124 @@ func TestDirtyEntryRejectsInvalidEncoding(t *testing.T) {
 			_, err := DecodeDirtyEntry(test.data)
 			require.Error(t, err)
 		})
+	}
+}
+
+func TestTraceRecordRoundTrip(t *testing.T) {
+	record := TraceRecord{DocID: []byte{0, 255, 1, 254}, Row: typedTestDoc(t)}
+	encoded, err := EncodeTraceRecord(record)
+	require.NoError(t, err)
+	require.Equal(t, codecVersion, encoded[0])
+
+	decoded, err := DecodeTraceRecord(encoded)
+	require.NoError(t, err)
+	require.Equal(t, record.DocID, decoded.DocID)
+	require.Equal(t, record.Row.Hidden, decoded.Row.Hidden)
+	require.Equal(t, record.Row.Status, decoded.Row.Status)
+	require.Equal(t, record.Row.CollectionVersionID, decoded.Row.CollectionVersionID)
+	require.Len(t, decoded.Row.Fields, len(record.Row.Fields))
+	for i := range record.Row.Fields {
+		require.Equal(t, reflect.TypeOf(record.Row.Fields[i]), reflect.TypeOf(decoded.Row.Fields[i]), "field %d type", i)
+	}
+	require.Equal(t, record.Row.Fields[:11], decoded.Row.Fields[:11])
+	decodedJSON, ok := decoded.Row.Fields[11].(client.JSON)
+	require.True(t, ok)
+	require.Equal(t, requireValue[client.JSON](t, record.Row.Fields[11]).Unwrap(), decodedJSON.Unwrap())
+	require.Equal(t, record.Row.Fields[12:], decoded.Row.Fields[12:])
+
+	reencoded, err := EncodeTraceRecord(decoded)
+	require.NoError(t, err)
+	require.Equal(t, encoded, reencoded)
+}
+
+func TestTraceRecordPreservesNilAndEmptyDocID(t *testing.T) {
+	for _, docID := range [][]byte{nil, {}} {
+		encoded, err := EncodeTraceRecord(TraceRecord{DocID: docID})
+		require.NoError(t, err)
+		decoded, err := DecodeTraceRecord(encoded)
+		require.NoError(t, err)
+		if docID == nil {
+			require.Nil(t, decoded.DocID)
+		} else {
+			require.NotNil(t, decoded.DocID)
+		}
+	}
+}
+
+func TestTraceRecordDeepCopiesBytes(t *testing.T) {
+	record := TraceRecord{
+		DocID: []byte{1, 2},
+		Row: core.Doc{Fields: core.DocFields{
+			[]byte{3, 4},
+			[][]byte{{5, 6}},
+			core.Doc{Fields: core.DocFields{[]byte{7, 8}}},
+		}},
+	}
+	encoded, err := EncodeTraceRecord(record)
+	require.NoError(t, err)
+
+	record.DocID[0] = 9
+	requireValue[[]byte](t, record.Row.Fields[0])[0] = 9
+	requireValue[[][]byte](t, record.Row.Fields[1])[0][0] = 9
+	nested := requireValue[core.Doc](t, record.Row.Fields[2])
+	requireValue[[]byte](t, nested.Fields[0])[0] = 9
+
+	decoded, err := DecodeTraceRecord(encoded)
+	require.NoError(t, err)
+	require.Equal(t, []byte{1, 2}, decoded.DocID)
+	require.Equal(t, []byte{3, 4}, decoded.Row.Fields[0])
+	require.Equal(t, [][]byte{{5, 6}}, decoded.Row.Fields[1])
+	require.Equal(t, []byte{7, 8}, requireValue[core.Doc](t, decoded.Row.Fields[2]).Fields[0])
+
+	decoded.DocID[0] = 10
+	requireValue[[]byte](t, decoded.Row.Fields[0])[0] = 10
+	decodedAgain, err := DecodeTraceRecord(encoded)
+	require.NoError(t, err)
+	require.Equal(t, []byte{1, 2}, decodedAgain.DocID)
+	require.Equal(t, []byte{3, 4}, decodedAgain.Row.Fields[0])
+}
+
+func TestTraceRecordRejectsInvalidValues(t *testing.T) {
+	_, err := EncodeTraceRecord(TraceRecord{Row: core.Doc{Fields: core.DocFields{make(chan struct{})}}})
+	require.ErrorContains(t, err, "unsupported row value type")
+}
+
+func TestTraceRecordRejectsInvalidEncoding(t *testing.T) {
+	em, err := client.CborEncodingOptions().EncMode()
+	require.NoError(t, err)
+	valid, err := EncodeTraceRecord(TraceRecord{DocID: []byte("id")})
+	require.NoError(t, err)
+	unknownValue, err := encodeTag(em, 99998, nil)
+	require.NoError(t, err)
+	nonDocument, err := encodeValue(em, "not a document")
+	require.NoError(t, err)
+
+	nonCanonical := append([]byte(nil), valid...)
+	nonCanonical = append(nonCanonical[:1], append([]byte{0x98, 0x02}, nonCanonical[2:]...)...)
+	cases := []struct {
+		name string
+		data []byte
+	}{
+		{name: "empty", data: nil},
+		{name: "version only", data: []byte{codecVersion}},
+		{name: "unknown version", data: append([]byte{2}, valid[1:]...)},
+		{name: "invalid CBOR", data: []byte{codecVersion, 0xff}},
+		{name: "wrong schema", data: versionedMarshal(t, em, []any{[]byte("id")})},
+		{name: "wrong document ID type", data: versionedMarshal(t, em, []any{"id", nonDocument})},
+		{name: "unknown row value tag", data: versionedMarshal(t, em, []any{[]byte("id"), unknownValue})},
+		{name: "non-document row value", data: versionedMarshal(t, em, []any{[]byte("id"), nonDocument})},
+		{name: "trailing CBOR item", data: append(append([]byte(nil), valid...), 0x00)},
+		{name: "non-canonical array", data: nonCanonical},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			_, err := DecodeTraceRecord(test.data)
+			require.Error(t, err)
+		})
+	}
+	for i := range valid {
+		_, err := DecodeTraceRecord(valid[:i])
+		require.Error(t, err, "truncated at byte %d", i)
 	}
 }
 

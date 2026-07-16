@@ -11,6 +11,7 @@
 package views
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"time"
@@ -85,6 +86,12 @@ type DirtyEntry struct {
 	CollectionShortID uint32
 	DocShortID        uint64
 	DocID             []byte
+}
+
+// TraceRecord is one projected source row persisted in a dataflow trace.
+type TraceRecord struct {
+	DocID []byte
+	Row   core.Doc
 }
 
 // EncodeRowOutcome encodes an outcome as one version byte followed by canonical CBOR.
@@ -228,6 +235,58 @@ func DecodeDirtyEntry(data []byte) (DirtyEntry, error) {
 	}
 	if err := cbor.Unmarshal(items[5], &result.DocID); err != nil {
 		return DirtyEntry{}, fmt.Errorf("decode dirty document ID: %w", err)
+	}
+	return result, nil
+}
+
+// EncodeTraceRecord encodes a trace record as one version byte followed by canonical CBOR.
+func EncodeTraceRecord(record TraceRecord) ([]byte, error) {
+	em, err := client.CborEncodingOptions().EncMode()
+	if err != nil {
+		return nil, fmt.Errorf("create CBOR encoder: %w", err)
+	}
+	row, err := encodeValue(em, record.Row)
+	if err != nil {
+		return nil, fmt.Errorf("encode trace row: %w", err)
+	}
+	body, err := em.Marshal([]any{record.DocID, row})
+	if err != nil {
+		return nil, fmt.Errorf("encode trace record: %w", err)
+	}
+	return append([]byte{codecVersion}, body...), nil
+}
+
+// DecodeTraceRecord decodes a strictly canonical, versioned trace record.
+func DecodeTraceRecord(data []byte) (TraceRecord, error) {
+	body, err := decodeVersion(data)
+	if err != nil {
+		return TraceRecord{}, err
+	}
+	items, err := decodeArray(body, 2, "trace record")
+	if err != nil {
+		return TraceRecord{}, err
+	}
+
+	result := TraceRecord{}
+	if err := cbor.Unmarshal(items[0], &result.DocID); err != nil {
+		return TraceRecord{}, fmt.Errorf("decode trace document ID: %w", err)
+	}
+	value, err := decodeValue(items[1])
+	if err != nil {
+		return TraceRecord{}, fmt.Errorf("decode trace row: %w", err)
+	}
+	row, ok := value.(core.Doc)
+	if !ok {
+		return TraceRecord{}, fmt.Errorf("trace row contains %T, expected core.Doc", value)
+	}
+	result.Row = row
+
+	canonical, err := EncodeTraceRecord(result)
+	if err != nil {
+		return TraceRecord{}, err
+	}
+	if !bytes.Equal(data, canonical) {
+		return TraceRecord{}, fmt.Errorf("trace record is not canonically encoded")
 	}
 	return result, nil
 }
