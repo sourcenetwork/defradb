@@ -56,6 +56,7 @@ func ensureContextTxn(ctx context.Context, db *DB, readOnly bool) (context.Conte
 			BasicTxn: txn.BasicTxn,
 			db:       txn.db,
 			explicit: true,
+			capture:  txn.capture,
 			isClosed: txn.isClosed,
 			// We do not need to copy the mutex (or a pointer to it), as if we are doing this,
 			// we can be sure that this txn clone is a child of the parent context, and so
@@ -84,6 +85,7 @@ func ensureContextTxnShim(ctx context.Context, db *DB) (context.Context, datasto
 				BasicTxn: txn.BasicTxn,
 				db:       txn.db,
 				explicit: true,
+				capture:  txn.capture,
 				isClosed: txn.isClosed,
 				// We do not need to copy the mutex (or a pointer to it), as if we are doing this,
 				// we can be sure that this txn clone is a child of the parent context, and so
@@ -133,6 +135,7 @@ type Txn struct {
 	*datastore.BasicTxn
 	db       *DB
 	explicit bool
+	capture  *captureState
 
 	// Badger will panic if a transaction is used after it has been committed/discarded, which is not
 	// great for users, and is a pain for us testing, so we handle this upfront here, returning an
@@ -154,9 +157,16 @@ var _ client.Txn = (*Txn)(nil)
 
 // wrapDatastoreTxn returns a new Txn from the rootstore.
 func wrapDatastoreTxn(txn *datastore.BasicTxn, db *DB) *Txn {
+	capture := newCaptureState()
+	// These must remain the first synchronous completion callbacks so capture
+	// publication and gate release precede callbacks registered by callers.
+	txn.OnSuccess(func() { capture.complete(true) })
+	txn.OnError(func() { capture.complete(false) })
+	txn.OnDiscard(func() { capture.complete(false) })
 	return &Txn{
 		BasicTxn: txn,
 		db:       db,
+		capture:  capture,
 	}
 }
 
@@ -174,7 +184,7 @@ func (txn *Txn) Commit() error {
 	txn.inProgressLock.Lock()
 	defer txn.inProgressLock.Unlock()
 
-	err := txn.BasicTxn.Commit()
+	err := txn.db.viewCapture.commit(txn, txn.capture.snapshot())
 	if err != nil {
 		return err
 	}

@@ -195,6 +195,7 @@ func (c *collection) applyDelete(
 	if err != nil {
 		return err
 	}
+	recordDocumentWrite(ctx, primaryKey.CollectionShortID, primaryKey.DocShortID, docID)
 	if err := id.SetBlockDocIDMapping(ctx, link.Cid, docID); err != nil {
 		return err
 	}

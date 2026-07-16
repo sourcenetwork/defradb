@@ -507,6 +507,16 @@ func (c *collection) save(
 			return err
 		}
 	}
+	captureDocID := doc.ID().String()
+	if !isAdd {
+		captureDocID, err = c.getDocIDFromPrimaryKey(ctx, primaryKey)
+		if err != nil {
+			return err
+		}
+		if captureDocID == "" {
+			return NewErrDocIDNotFound(doc.ID().String())
+		}
+	}
 
 	encryptionDocID := keys.EncodeDocRef(collectionShortID, primaryKey.DocShortID)
 
@@ -620,7 +630,9 @@ func (c *collection) save(
 		}
 		client.ApplySavedDocumentID(doc, docID)
 		updateDocID = docID.String()
+		captureDocID = updateDocID
 	}
+	recordDocumentWrite(ctx, collectionShortID, primaryKey.DocShortID, captureDocID)
 	if err := id.SetBlockDocIDMapping(ctx, link.Cid, updateDocID); err != nil {
 		return err
 	}

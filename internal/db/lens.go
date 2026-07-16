@@ -89,11 +89,6 @@ func (db *DB) setMigration(ctx context.Context, cfg client.LensConfig) (string, 
 			IsMaterialized: true,
 			IsPlaceholder:  true,
 		}
-
-		err = description.SaveCollection(ctx, db.collectionRepository, sourceCol)
-		if err != nil {
-			return "", noRebuild, err
-		}
 	}
 
 	if !dstFound {
@@ -114,6 +109,21 @@ func (db *DB) setMigration(ctx context.Context, cfg client.LensConfig) (string, 
 	id, err := db.getLensStore(ctx).Add(ctx, cfg.Lens)
 	if err != nil {
 		return "", noRebuild, err
+	}
+	if srcFound && dstFound && dstCol.PreviousVersion.HasValue() {
+		previous := dstCol.PreviousVersion.Value()
+		if previous.SourceCollectionID == sourceCol.VersionID &&
+			previous.Transform.HasValue() && previous.Transform.Value() == id {
+			return id, noRebuild, nil
+		}
+	}
+
+	recordViewCompilationChange(ctx)
+	if !srcFound {
+		err = description.SaveCollection(ctx, db.collectionRepository, sourceCol)
+		if err != nil {
+			return "", noRebuild, err
+		}
 	}
 
 	dstCol.PreviousVersion = immutable.Some(client.CollectionSource{

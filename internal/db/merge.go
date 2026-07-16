@@ -108,6 +108,20 @@ func (db *DB) executeMerge(ctx context.Context, col *collection, dagMerge event.
 	if err != nil {
 		return NewErrMergeComposites(err, dagMerge.DocID)
 	}
+	collectionShortID, err := id.GetCollectionShortID(ctx, col.Version().CollectionID)
+	if err != nil {
+		return NewErrGetCollectionShortIDForMerge(err, col.Version().CollectionID)
+	}
+	for docID := range mp.docIDs {
+		docShortID, found, err := id.GetDocShortID(ctx, collectionShortID, docID.String())
+		if err != nil {
+			return NewErrParseDocIDMerge(err, docID.String())
+		}
+		if !found {
+			return NewErrParseDocIDMerge(client.ErrMalformedDocID, docID.String())
+		}
+		recordDocumentWrite(ctx, collectionShortID, docShortID, docID.String())
+	}
 
 	for docID, oldDoc := range mp.docIDs {
 		err = syncIndexedDoc(ctx, docID, mp.col, oldDoc)

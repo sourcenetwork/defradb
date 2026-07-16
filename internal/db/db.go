@@ -124,6 +124,8 @@ type DB struct {
 	lockSet *lock.LockSet
 
 	collectionRepository *description.CollectionRepository
+
+	viewCapture *viewCaptureCoordinator
 }
 
 var _ client.TxnStore = (*DB)(nil)
@@ -153,6 +155,11 @@ func newDB(
 	}
 
 	ctx, cancel := context.WithCancel(ctx)
+	viewCapture, err := newViewCaptureCoordinator(ctx, rootstore)
+	if err != nil {
+		cancel()
+		return nil, err
+	}
 
 	lockSet := lock.NewLockSet()
 
@@ -175,6 +182,7 @@ func newDB(
 		p2pBlockSyncTimeout:     cfg.P2PBlockSyncTimeout,
 		lockSet:                 lockSet,
 		collectionRepository:    description.NewColCache(lockSet, datastore.NewUnsafeDatastore(rootstore)),
+		viewCapture:             viewCapture,
 	}
 
 	lensRuntime, err := newLensRuntime(LensRuntimeType(cfg.LensRuntime))

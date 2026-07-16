@@ -12,6 +12,7 @@ package db
 
 import (
 	"context"
+	"time"
 
 	"github.com/ipfs/go-cid"
 	ipld "github.com/ipfs/go-ipld-format"
@@ -28,6 +29,7 @@ import (
 	"github.com/sourcenetwork/defradb/internal/db/id"
 	"github.com/sourcenetwork/defradb/internal/keys"
 	"github.com/sourcenetwork/defradb/internal/utils"
+	"github.com/sourcenetwork/defradb/internal/views"
 )
 
 // We don't want to have to hold large volumes of IDs in memory, so we chunk
@@ -79,7 +81,7 @@ func (c *collection) Truncate(
 		return err
 	}
 
-	err = c.truncate(ctx)
+	err = c.truncateWithInvalidation(ctx, multistore.Systemstore(), collectionShortID)
 	if err != nil {
 		errErr := action.Set(
 			txnFreeCtx,
@@ -100,9 +102,7 @@ func (c *collection) Truncate(
 	return txn.Commit()
 }
 
-func (c *collection) truncate(
-	ctx context.Context,
-) error {
+func (c *collection) truncate(ctx context.Context) error {
 	sysStore := datastore.NewMultistore(c.db.rootstore, c.db.lockSet, c.db.blockStoreChunkSize).Systemstore()
 	collectionShortID, err := id.GetUncachedCollectionShortID(ctx, c.def.CollectionID, sysStore)
 	if err != nil {
@@ -110,8 +110,62 @@ func (c *collection) truncate(
 	}
 
 	// Truncate deletes through root stores, so keep these operations out of the outer txn.
-	ctx = corekv.SetCtxTxn(ctx, nil)
+	return c.truncateCollectionData(corekv.SetCtxTxn(ctx, nil), collectionShortID)
+}
 
+func (c *collection) truncateWithInvalidation(
+	ctx context.Context,
+	sysStore corekv.ReaderWriter,
+	collectionShortID uint32,
+) (err error) {
+	ctx = corekv.SetCtxTxn(ctx, nil)
+	key, invalidation, err := startTruncateInvalidation(ctx, sysStore, collectionShortID)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		invalidation.Phase = views.InvalidationPhaseReady
+		err = errors.Join(err, setTruncateInvalidation(ctx, sysStore, key, invalidation))
+	}()
+
+	return c.truncateCollectionData(ctx, collectionShortID)
+}
+
+func startTruncateInvalidation(
+	ctx context.Context,
+	sysStore corekv.ReaderWriter,
+	collectionShortID uint32,
+) (keys.ViewInvalidationKey, views.Invalidation, error) {
+	controlID, err := newViewControlID()
+	if err != nil {
+		return keys.ViewInvalidationKey{}, views.Invalidation{}, err
+	}
+	key := keys.NewViewInvalidationKey(collectionShortID, controlID)
+	invalidation := views.Invalidation{
+		Reason:    views.InvalidationReasonTruncate,
+		Timestamp: time.Now().UnixMilli(),
+		Phase:     views.InvalidationPhaseDeleting,
+	}
+	if err := setTruncateInvalidation(ctx, sysStore, key, invalidation); err != nil {
+		return keys.ViewInvalidationKey{}, views.Invalidation{}, err
+	}
+	return key, invalidation, nil
+}
+
+func setTruncateInvalidation(
+	ctx context.Context,
+	sysStore corekv.ReaderWriter,
+	key keys.ViewInvalidationKey,
+	invalidation views.Invalidation,
+) error {
+	value, err := views.EncodeInvalidation(invalidation)
+	if err != nil {
+		return err
+	}
+	return sysStore.Set(ctx, key.Bytes(), value)
+}
+
+func (c *collection) truncateCollectionData(ctx context.Context, collectionShortID uint32) error {
 	// The following operations must be performed without a transaction, due to store-level
 	// transaction size limits.  This lack of protection means that they must be performed
 	// in the order that will never result in orphaned key-values, so that a reattempt at the
@@ -121,7 +175,7 @@ func (c *collection) truncate(
 	// documents as some stores such as leveldb do not support the opening of multiple transactions
 	// at the same time.
 
-	err = c.hardDeleteDocKeysAndHeadstore(ctx, collectionShortID)
+	err := c.hardDeleteDocKeysAndHeadstore(ctx, collectionShortID)
 	if err != nil {
 		return err
 	}

@@ -81,6 +81,9 @@ func (db *DB) addCollections(
 	if err != nil {
 		return nil, err
 	}
+	if len(parseResults) > 0 {
+		recordViewCompilationChange(ctx)
+	}
 
 	for _, def := range parseResults {
 		// Index epoch allocation needs the collection short ID, but SaveCollection only registers
@@ -340,6 +343,9 @@ existingVersionLoop:
 	if err != nil {
 		return nil, err
 	}
+	if collectionDefinitionsChangeViewCompilation(existingCols, newCollections) {
+		recordViewCompilationChange(ctx)
+	}
 
 	err = db.deleteCollectionVersions(ctx, removedCollectionVersions)
 	if err != nil {
@@ -418,6 +424,40 @@ existingVersionLoop:
 	}
 
 	return backfills, db.loadCollectionDefinitions(ctx)
+}
+
+// collectionDefinitionsChangeViewCompilation reports whether persisted compile inputs changed.
+// Indexes are deliberately excluded from incremental-view fingerprints.
+func collectionDefinitionsChangeViewCompilation(
+	oldCollections []client.CollectionVersion,
+	newCollections []client.CollectionVersion,
+) bool {
+	oldByID := make(map[string]client.CollectionVersion, len(oldCollections))
+	for _, col := range oldCollections {
+		oldByID[col.VersionID] = col
+	}
+	newByID := make(map[string]client.CollectionVersion, len(newCollections))
+	for _, col := range newCollections {
+		newByID[col.VersionID] = col
+	}
+
+	if len(oldByID) != len(newByID) {
+		return true
+	}
+	for versionID, oldCol := range oldByID {
+		newCol, ok := newByID[versionID]
+		if !ok {
+			return true
+		}
+		oldCol.Indexes = nil
+		oldCol.EncryptedIndexes = nil
+		newCol.Indexes = nil
+		newCol.EncryptedIndexes = nil
+		if !oldCol.Equal(newCol) {
+			return true
+		}
+	}
+	return false
 }
 
 const (
@@ -594,6 +634,9 @@ func (db *DB) setActiveCollectionVersion(
 	colsWithRoot, err := description.GetCollectionsByCollectionID(ctx, db.collectionRepository, col.CollectionID)
 	if err != nil {
 		return noRebuild, err
+	}
+	if !col.IsActive {
+		recordViewCompilationChange(ctx)
 	}
 
 	// The optional collection is used to track if there was a switch to another version.
