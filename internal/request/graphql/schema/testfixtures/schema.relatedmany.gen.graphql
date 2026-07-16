@@ -3325,11 +3325,12 @@ directive @index(
 
 """
 @materialized is a directive that specifies whether a collection is cached or not.
- It will default to true if ommited.  If multiple @materialized directives are provided, they will aggregated
- with OR logic (if any are true, the collection will be cached).
+ It will default to true if omitted. If multiple @materialized directives are provided, their arguments are
+ aggregated independently with OR logic.
 """
 directive @materialized(
     if: Boolean
+    incremental: Boolean
 ) on OBJECT
 
 "@policy is a directive that can be used to link a policy on a collection type."

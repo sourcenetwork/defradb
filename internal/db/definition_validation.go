@@ -23,6 +23,7 @@ import (
 	"github.com/sourcenetwork/defradb/internal/datastore"
 	"github.com/sourcenetwork/defradb/internal/db/id"
 	"github.com/sourcenetwork/defradb/internal/keys"
+	"github.com/sourcenetwork/defradb/internal/views"
 )
 
 // definitionState holds collection descriptions in easily accessible
@@ -32,9 +33,10 @@ import (
 type definitionState struct {
 	collections []client.CollectionVersion
 
-	collectionsByID          map[string]client.CollectionVersion
-	activeCollectionsByName  map[string]client.CollectionVersion
-	activeCollectionsByColID map[string]client.CollectionVersion
+	collectionsByID                map[string]client.CollectionVersion
+	activeCollectionsByName        map[string]client.CollectionVersion
+	activeCollectionsByColID       map[string]client.CollectionVersion
+	collectionsByPreviousVersionID map[string][]client.CollectionVersion
 }
 
 // newDefinitionState creates a new definitionState object given the provided
@@ -45,6 +47,7 @@ func newDefinitionState(
 	collectionsByID := map[string]client.CollectionVersion{}
 	activeCollectionsByName := map[string]client.CollectionVersion{}
 	activeCollectionsByColID := map[string]client.CollectionVersion{}
+	collectionsByPreviousVersionID := map[string][]client.CollectionVersion{}
 
 	for _, col := range collections {
 		if col.IsActive {
@@ -55,13 +58,18 @@ func newDefinitionState(
 		if col.VersionID != "" {
 			collectionsByID[col.VersionID] = col
 		}
+		if col.PreviousVersion.HasValue() {
+			previousID := col.PreviousVersion.Value().SourceCollectionID
+			collectionsByPreviousVersionID[previousID] = append(collectionsByPreviousVersionID[previousID], col)
+		}
 	}
 
 	return &definitionState{
-		collections:              collections,
-		collectionsByID:          collectionsByID,
-		activeCollectionsByName:  activeCollectionsByName,
-		activeCollectionsByColID: activeCollectionsByColID,
+		collections:                    collections,
+		collectionsByID:                collectionsByID,
+		activeCollectionsByName:        activeCollectionsByName,
+		activeCollectionsByColID:       activeCollectionsByColID,
+		collectionsByPreviousVersionID: collectionsByPreviousVersionID,
 	}
 }
 
@@ -116,6 +124,33 @@ func (s *definitionState) getCollection(
 	return client.CollectionVersion{}, false
 }
 
+func (s *definitionState) collectionHistory(target client.CollectionVersion) []client.CollectionVersion {
+	result := make([]client.CollectionVersion, 0)
+	pending := []string{target.VersionID}
+	visited := map[string]struct{}{}
+	for len(pending) > 0 {
+		versionID := pending[len(pending)-1]
+		pending = pending[:len(pending)-1]
+		if _, ok := visited[versionID]; ok {
+			continue
+		}
+		visited[versionID] = struct{}{}
+
+		collection, ok := s.collectionsByID[versionID]
+		if !ok || collection.CollectionID != target.CollectionID {
+			continue
+		}
+		result = append(result, collection)
+		if collection.PreviousVersion.HasValue() {
+			pending = append(pending, collection.PreviousVersion.Value().SourceCollectionID)
+		}
+		for _, next := range s.collectionsByPreviousVersionID[versionID] {
+			pending = append(pending, next.VersionID)
+		}
+	}
+	return result
+}
+
 // definitionValidator aliases the signature that all collection
 // validation functions should follow.
 type definitionValidator = func(
@@ -143,6 +178,7 @@ var updateOnlyValidators = []definitionValidator{
 	validateFieldNotMutated,
 	validateFieldNotMoved,
 	validateCollectionNameNotMutated,
+	validateIncrementalViewNotDisabled,
 	validateDematerializedViewHasNoData,
 	validateNonNillableFieldNotAdded,
 }
@@ -177,6 +213,7 @@ var globalValidators = []definitionValidator{
 	validateSelfReferences,
 	validateCollectionMaterialized,
 	validateMaterializedHasNoPolicy,
+	validateIncrementalView,
 	validateCollectionFieldDefaultValue,
 	validateEmbeddingAndKindCompatible,
 	validateEmbeddingFieldsForGeneration,
@@ -1194,6 +1231,71 @@ func validateMaterializedHasNoPolicy(
 	for _, col := range newState.collections {
 		if col.IsMaterialized && col.Query.HasValue() && col.Policy.HasValue() {
 			errs = append(errs, NewErrMaterializedViewAndACPNotSupported(col.Name))
+		}
+	}
+
+	return errors.Join(errs...)
+}
+
+func validateIncrementalViewNotDisabled(
+	ctx context.Context,
+	db *DB,
+	newState *definitionState,
+	oldState *definitionState,
+) error {
+	var errs []error
+	for _, col := range newState.collections {
+		oldCol, ok := oldState.collectionsByID[col.VersionID]
+		if ok && oldCol.IsIncremental && !col.IsIncremental {
+			errs = append(errs, NewErrIncrementalViewCannotBeDisabled(col.Name))
+		}
+	}
+
+	return errors.Join(errs...)
+}
+
+func validateIncrementalView(
+	_ context.Context,
+	_ *DB,
+	newState *definitionState,
+	oldState *definitionState,
+) error {
+	var errs []error
+	for _, col := range newState.collections {
+		if !col.IsIncremental {
+			continue
+		}
+		if !col.Query.HasValue() {
+			errs = append(errs, NewErrIncrementalViewMissingQuery(col.Name))
+			continue
+		}
+		if !col.IsMaterialized {
+			errs = append(errs, NewErrIncrementalViewNotMaterialized(col.Name))
+			continue
+		}
+		oldCol, exists := oldState.collectionsByID[col.VersionID]
+		if exists && oldCol.IsIncremental {
+			continue
+		}
+
+		source := col.Query.Value()
+		root, ok := newState.activeCollectionsByName[source.Query.Name]
+		if !ok {
+			errs = append(errs, client.NewErrCollectionNotFoundForName(source.Query.Name))
+			continue
+		}
+
+		err := views.Classify(
+			source,
+			root,
+			func(host client.CollectionVersion, kind client.FieldKind) (client.CollectionVersion, bool, error) {
+				related, found := newState.getCollection(host, kind)
+				return related, found, nil
+			},
+			newState.collectionHistory,
+		)
+		if err != nil {
+			errs = append(errs, err)
 		}
 	}
 

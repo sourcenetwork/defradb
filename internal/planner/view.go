@@ -32,7 +32,7 @@ type viewNode struct {
 
 func (p *Planner) View(query *mapper.Select, col client.Collection) (planNode, error) {
 	var source planNode
-	if col.Version().IsMaterialized {
+	if col.Version().IsMaterialized && !col.Version().IsIncremental {
 		source = p.newCachedViewFetcher(col.Version(), query.DocumentMapping)
 	} else {
 		viewQuery := col.Version().Query.Value().Query

@@ -83,6 +83,7 @@ func assertCollectionVersions(
 		}
 
 		require.Equal(s.T, expected.IsMaterialized, actual.IsMaterialized)
+		require.Equal(s.T, expected.IsIncremental, actual.IsIncremental)
 		require.Equal(s.T, expected.IsBranchable, actual.IsBranchable)
 		require.Equal(s.T, expected.IsActive, actual.IsActive)
 

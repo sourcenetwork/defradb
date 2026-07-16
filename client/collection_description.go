@@ -102,6 +102,12 @@ type CollectionVersion struct {
 	// another collection/query (is a View).
 	IsMaterialized bool
 
+	// IsIncremental defines whether this materialized view is maintained incrementally.
+	//
+	// This is local configuration persisted by this node. It is not part of the collection's
+	// immutable definition and is not synchronized over P2P.
+	IsIncremental bool
+
 	// IsBranchable defines whether the history of this collection is tracked as a single,
 	// verifiable entity.
 	//

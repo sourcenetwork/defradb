@@ -59,8 +59,9 @@ const (
 	DefaultDirectiveLabel     = "default"
 	DefaultDirectivePropValue = "value"
 
-	MaterializedDirectiveLabel  = "materialized"
-	MaterializedDirectivePropIf = "if"
+	MaterializedDirectiveLabel           = "materialized"
+	MaterializedDirectivePropIf          = "if"
+	MaterializedDirectivePropIncremental = "incremental"
 
 	BranchableDirectiveLabel  = "branchable"
 	BranchableDirectivePropIf = "if"
@@ -233,10 +234,13 @@ func MaterializedDirective() *gql.Directive {
 	return gql.NewDirective(gql.DirectiveConfig{
 		Name: MaterializedDirectiveLabel,
 		Description: `@materialized is a directive that specifies whether a collection is cached or not.
- It will default to true if ommited.  If multiple @materialized directives are provided, they will aggregated
- with OR logic (if any are true, the collection will be cached).`,
+ It will default to true if omitted. If multiple @materialized directives are provided, their arguments are
+ aggregated independently with OR logic.`,
 		Args: gql.FieldConfigArgument{
 			MaterializedDirectivePropIf: &gql.ArgumentConfig{
+				Type: gql.Boolean,
+			},
+			MaterializedDirectivePropIncremental: &gql.ArgumentConfig{
 				Type: gql.Boolean,
 			},
 		},

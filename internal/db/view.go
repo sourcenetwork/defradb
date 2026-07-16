@@ -99,7 +99,7 @@ func (db *DB) addView(
 	}
 
 	for _, view := range returnDescriptions {
-		if view.Query.HasValue() && view.IsMaterialized {
+		if view.Query.HasValue() && view.IsMaterialized && !view.IsIncremental {
 			err := db.refreshViews(ctx, utils.NewOptions(options.GetCollections().SetVersionID(view.VersionID)))
 			if err != nil {
 				return nil, err
@@ -123,8 +123,8 @@ func (db *DB) refreshViews(
 	txn := datastore.CtxMustGetTxn(ctx)
 
 	for _, col := range cols {
-		if !col.IsMaterialized {
-			// We only care about materialized views here, so skip any that aren't
+		if !col.IsMaterialized || col.IsIncremental {
+			// Incremental views are evaluated directly until their engine is available.
 			continue
 		}
 

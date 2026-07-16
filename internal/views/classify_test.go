@@ -1,0 +1,586 @@
+// Copyright 2026 Democratized Data Foundation
+//
+// Use of this software is governed by the Business Source License
+// included in the file licenses/BSL.txt.
+//
+// As of the Change Date specified in that file, in accordance with
+// the Business Source License, use of this software will be governed
+// by the Apache License, Version 2.0, included in the file
+// licenses/APL.txt.
+
+package views
+
+import (
+	"errors"
+	"fmt"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/sourcenetwork/defradb/client"
+	"github.com/sourcenetwork/defradb/client/request"
+	"github.com/sourcenetwork/immutable"
+)
+
+func TestClassifyAccepted(t *testing.T) {
+	root, _, resolver := classifierCollections()
+	tests := map[string]request.Select{
+		"root scalar": {
+			ChildSelect: request.ChildSelect{Fields: []request.Selection{&request.Field{Name: "title"}}},
+		},
+		"aliased scalar": {
+			ChildSelect: request.ChildSelect{Fields: []request.Selection{&request.Field{
+				Name:  "title",
+				Alias: immutable.Some("heading"),
+			}}},
+		},
+		"selected doc ID": {
+			ChildSelect: request.ChildSelect{Fields: []request.Selection{&request.Field{Name: request.DocIDFieldName}}},
+		},
+		"root scalar filter with logical operators and alias": {
+			Filterable: request.Filterable{Filter: immutable.Some(request.Filter{Conditions: map[string]any{
+				request.FilterOpAnd: []any{
+					map[string]any{"title": map[string]any{"_eq": "one"}},
+					map[string]any{request.FilterOpOr: []any{
+						map[string]any{request.AliasFieldName: map[string]any{
+							"title": map[string]any{"_eq": "two"},
+						}},
+						map[string]any{request.FilterOpNot: map[string]any{
+							"age": map[string]any{"_lt": 10},
+						}},
+					}},
+				},
+			}})},
+			ChildSelect: request.ChildSelect{Fields: []request.Selection{&request.Field{Name: "title"}}},
+		},
+		"root relation ID filter": {
+			Filterable: request.Filterable{Filter: immutable.Some(request.Filter{Conditions: map[string]any{
+				request.ToFieldID("child"): map[string]any{"_eq": "bae-abc"},
+			}})},
+			ChildSelect: request.ChildSelect{Fields: []request.Selection{&request.Field{Name: "title"}}},
+		},
+	}
+
+	for name, query := range tests {
+		t.Run(name, func(t *testing.T) {
+			source := client.QuerySource{Query: query}
+			require.NoError(t, Classify(source, root, resolver, nil))
+		})
+	}
+}
+
+func TestClassifyPermanentReasons(t *testing.T) {
+	root, child, resolver := classifierCollections()
+	order := immutable.Some(request.OrderBy{})
+	limit := immutable.Some(uint64(0))
+	offset := immutable.Some(uint64(0))
+	groupBy := immutable.Some(request.GroupBy{})
+
+	tests := []struct {
+		name   string
+		source client.QuerySource
+		root   client.CollectionVersion
+		code   ReasonCode
+	}{
+		{
+			name: "definition order",
+			source: sourceFor(request.Select{
+				Orderable: request.Orderable{OrderBy: order},
+			}),
+			root: root,
+			code: ReasonViewDefinitionOrder,
+		},
+		{
+			name: "definition limit",
+			source: sourceFor(request.Select{
+				Limitable: request.Limitable{Limit: limit},
+			}),
+			root: root,
+			code: ReasonViewDefinitionLimit,
+		},
+		{
+			name: "definition offset",
+			source: sourceFor(request.Select{
+				Offsetable: request.Offsetable{Offset: offset},
+			}),
+			root: root,
+			code: ReasonViewDefinitionOffset,
+		},
+		{
+			name: "grouped relation",
+			source: sourceFor(request.Select{
+				Groupable: request.Groupable{GroupBy: groupBy},
+				ChildSelect: request.ChildSelect{Fields: []request.Selection{
+					&request.Select{Field: request.Field{Name: "child"}},
+				}},
+			}),
+			root: root,
+			code: ReasonViewGroupedRelation,
+		},
+		{
+			name: "aggregate contributor relation filter",
+			source: sourceFor(request.Select{ChildSelect: request.ChildSelect{Fields: []request.Selection{
+				&request.Aggregate{
+					Field: request.Field{Name: request.CountFieldName},
+					Targets: []*request.AggregateTarget{{
+						HostName: "child",
+						Filterable: request.Filterable{Filter: immutable.Some(request.Filter{Conditions: map[string]any{
+							"grand": map[string]any{"name": map[string]any{"_eq": "target"}},
+						}})},
+					}},
+				},
+			}}}),
+			root: root,
+			code: ReasonViewAggregateRelationFilter,
+		},
+		{
+			name: "aggregate target order",
+			source: aggregateSource(&request.AggregateTarget{
+				HostName:  "child",
+				Orderable: request.Orderable{OrderBy: order},
+			}),
+			root: root,
+			code: ReasonViewAggregateTargetOrder,
+		},
+		{
+			name: "aggregate target limit",
+			source: aggregateSource(&request.AggregateTarget{
+				HostName:  "child",
+				Limitable: request.Limitable{Limit: limit},
+			}),
+			root: root,
+			code: ReasonViewAggregateTargetLimit,
+		},
+		{
+			name: "aggregate target offset",
+			source: aggregateSource(&request.AggregateTarget{
+				HostName:   "child",
+				Offsetable: request.Offsetable{Offset: offset},
+			}),
+			root: root,
+			code: ReasonViewAggregateTargetOffset,
+		},
+		{
+			name:   "view source",
+			source: scalarSource(),
+			root: func(collection client.CollectionVersion) client.CollectionVersion {
+				collection.Query = immutable.Some(scalarSource())
+				return collection
+			}(root),
+			code: ReasonViewSource,
+		},
+		{
+			name: "version selection",
+			source: sourceFor(request.Select{ChildSelect: request.ChildSelect{Fields: []request.Selection{
+				&request.Select{Field: request.Field{Name: request.VersionFieldName}},
+			}}}),
+			root: root,
+			code: ReasonViewVersion,
+		},
+		{
+			name: "CID target",
+			source: sourceFor(request.Select{
+				CIDFilter: request.CIDFilter{CIDs: immutable.Some([]string{})},
+			}),
+			root: root,
+			code: ReasonViewCIDTarget,
+		},
+		{
+			name: "document ID target",
+			source: sourceFor(request.Select{
+				DocIDsFilter: request.DocIDsFilter{DocIDs: immutable.Some([]string{})},
+			}),
+			root: root,
+			code: ReasonViewDocIDTarget,
+		},
+		{
+			name: "show deleted",
+			source: sourceFor(request.Select{
+				ShowDeleted: true,
+			}),
+			root: root,
+			code: ReasonViewShowDeleted,
+		},
+		{
+			name: "Lens transform",
+			source: func() client.QuerySource {
+				source := scalarSource()
+				source.Transform = immutable.Some("lens-id")
+				return source
+			}(),
+			root: root,
+			code: ReasonViewLens,
+		},
+		{
+			name: "similarity",
+			source: sourceFor(request.Select{ChildSelect: request.ChildSelect{Fields: []request.Selection{
+				&request.Similarity{Field: request.Field{Name: request.SimilarityFieldName}},
+			}}}),
+			root: root,
+			code: ReasonViewSimilarity,
+		},
+		{
+			name:   "source policy",
+			source: scalarSource(),
+			root: func(collection client.CollectionVersion) client.CollectionVersion {
+				collection.Policy = immutable.Some(client.PolicyDescription{ID: "policy"})
+				return collection
+			}(root),
+			code: ReasonViewSourcePolicy,
+		},
+		{
+			name: "related view source",
+			source: sourceFor(request.Select{ChildSelect: request.ChildSelect{Fields: []request.Selection{
+				&request.Select{Field: request.Field{Name: "child"}},
+			}}}),
+			root: root,
+			code: ReasonViewSource,
+		},
+	}
+
+	child.Query = immutable.Some(scalarSource())
+	relatedViewResolver := collectionResolver(root, child, classifierGrandCollection())
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			usedResolver := resolver
+			if test.name == "related view source" {
+				usedResolver = relatedViewResolver
+			}
+			err := Classify(test.source, test.root, usedResolver, nil)
+			requireReason(t, err, test.code)
+		})
+	}
+}
+
+func TestClassifyTemporaryReasons(t *testing.T) {
+	root, _, resolver := classifierCollections()
+	tests := []struct {
+		name   string
+		source client.QuerySource
+		code   ReasonCode
+	}{
+		{
+			name: "selected relation",
+			source: sourceFor(request.Select{ChildSelect: request.ChildSelect{Fields: []request.Selection{
+				&request.Select{Field: request.Field{Name: "child"}},
+			}}}),
+			code: ReasonViewRelationPhase3,
+		},
+		{
+			name: "relation-dependent root filter through logical alias nesting",
+			source: sourceFor(request.Select{
+				Filterable: request.Filterable{Filter: immutable.Some(request.Filter{Conditions: map[string]any{
+					request.FilterOpOr: []any{map[string]any{
+						request.AliasFieldName: map[string]any{
+							"child": map[string]any{"name": map[string]any{"_eq": "target"}},
+						},
+					}},
+				}})},
+			}),
+			code: ReasonViewRelationPhase3,
+		},
+		{
+			name: "group by",
+			source: sourceFor(request.Select{
+				Groupable: request.Groupable{GroupBy: immutable.Some(request.GroupBy{})},
+			}),
+			code: ReasonViewGroupByPhase3,
+		},
+		{
+			name:   "aggregate",
+			source: aggregateSource(&request.AggregateTarget{HostName: "age"}),
+			code:   ReasonViewAggregatePhase3,
+		},
+		{
+			name: "group array",
+			source: sourceFor(request.Select{ChildSelect: request.ChildSelect{Fields: []request.Selection{
+				&request.Select{Field: request.Field{Name: request.GroupFieldName}},
+			}}}),
+			code: ReasonViewAggregatePhase3,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			requireReason(t, Classify(test.source, root, resolver, nil), test.code)
+		})
+	}
+}
+
+func TestClassifyResolvesAliasedRelationFilters(t *testing.T) {
+	root, child, _ := classifierCollections()
+	root.Fields[2].Name = "zchild"
+	resolver := collectionResolver(root, child, classifierGrandCollection())
+	source := sourceFor(request.Select{
+		Filterable: request.Filterable{Filter: immutable.Some(request.Filter{Conditions: map[string]any{
+			request.AliasFieldName: map[string]any{
+				"kid": map[string]any{"name": map[string]any{"_eq": "target"}},
+			},
+		}})},
+		ChildSelect: request.ChildSelect{Fields: []request.Selection{&request.Select{
+			Field: request.Field{Name: "zchild", Alias: immutable.Some("kid")},
+		}},
+		}})
+
+	err := Classify(source, root, resolver, nil)
+	requireReason(t, err, ReasonViewRelationPhase3)
+	var unsupported *UnsupportedError
+	require.ErrorAs(t, err, &unsupported)
+	require.Equal(t, []string{"filter", request.AliasFieldName, "kid"}, unsupported.Path)
+}
+
+func TestClassifyResolvesRelatedSourceMetadata(t *testing.T) {
+	root, child, _ := classifierCollections()
+	source := sourceFor(request.Select{ChildSelect: request.ChildSelect{Fields: []request.Selection{
+		&request.Select{Field: request.Field{Name: "child"}},
+	}}})
+	tests := []struct {
+		name  string
+		child client.CollectionVersion
+		code  ReasonCode
+	}{
+		{
+			name: "view",
+			child: func(collection client.CollectionVersion) client.CollectionVersion {
+				collection.Query = immutable.Some(scalarSource())
+				return collection
+			}(child),
+			code: ReasonViewSource,
+		},
+		{
+			name: "Lens chain",
+			child: func(collection client.CollectionVersion) client.CollectionVersion {
+				collection.PreviousVersion = immutable.Some(client.CollectionSource{Transform: immutable.Some("lens-id")})
+				return collection
+			}(child),
+			code: ReasonViewLens,
+		},
+		{
+			name: "policy",
+			child: func(collection client.CollectionVersion) client.CollectionVersion {
+				collection.Policy = immutable.Some(client.PolicyDescription{ID: "policy"})
+				return collection
+			}(child),
+			code: ReasonViewSourcePolicy,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			resolver := collectionResolver(root, test.child, classifierGrandCollection())
+			requireReason(t, Classify(source, root, resolver, nil), test.code)
+		})
+	}
+}
+
+func TestClassifyInspectsFullSourceHistory(t *testing.T) {
+	root, _, resolver := classifierCollections()
+	root.VersionID = "current"
+	root.CollectionID = "root"
+	root.PreviousVersion = immutable.Some(client.CollectionSource{SourceCollectionID: "previous"})
+	previous := root
+	previous.VersionID = "previous"
+	previous.PreviousVersion = immutable.Some(client.CollectionSource{
+		SourceCollectionID: "oldest",
+		Transform:          immutable.Some("lens-id"),
+	})
+
+	requireReason(
+		t,
+		Classify(scalarSource(), root, resolver, func(client.CollectionVersion) []client.CollectionVersion {
+			return []client.CollectionVersion{root, previous}
+		}),
+		ReasonViewLens,
+	)
+}
+
+func TestClassifyPermanentFindingsOutrankTemporaryFindings(t *testing.T) {
+	root, _, resolver := classifierCollections()
+	source := sourceFor(request.Select{
+		Orderable: request.Orderable{OrderBy: immutable.Some(request.OrderBy{})},
+		Groupable: request.Groupable{GroupBy: immutable.Some(request.GroupBy{})},
+		ChildSelect: request.ChildSelect{Fields: []request.Selection{
+			&request.Select{Field: request.Field{Name: "child"}},
+			&request.Aggregate{
+				Field:   request.Field{Name: request.CountFieldName},
+				Targets: []*request.AggregateTarget{{HostName: "child"}},
+			},
+		},
+		}})
+
+	requireReason(t, Classify(source, root, resolver, nil), ReasonViewDefinitionOrder)
+
+	source.Query.OrderBy = immutable.None[request.OrderBy]()
+	source.Query.Fields = []request.Selection{&request.Aggregate{
+		Field: request.Field{Name: request.CountFieldName},
+		Targets: []*request.AggregateTarget{{
+			HostName:  "child",
+			Limitable: request.Limitable{Limit: immutable.Some(uint64(1))},
+		}},
+	}}
+	requireReason(t, Classify(source, root, resolver, nil), ReasonViewAggregateTargetLimit)
+}
+
+func TestClassifyDefinitionClausesAreDetectedAtAnyDepth(t *testing.T) {
+	root, _, resolver := classifierCollections()
+	source := sourceFor(request.Select{ChildSelect: request.ChildSelect{Fields: []request.Selection{
+		&request.Select{
+			Field: request.Field{Name: "child"},
+			ChildSelect: request.ChildSelect{Fields: []request.Selection{
+				&request.Select{
+					Field:      request.Field{Name: "grand"},
+					Offsetable: request.Offsetable{Offset: immutable.Some(uint64(0))},
+				},
+			}},
+		},
+	}}})
+
+	requireReason(t, Classify(source, root, resolver, nil), ReasonViewDefinitionOffset)
+
+	commitSource := sourceFor(request.Select{ChildSelect: request.ChildSelect{Fields: []request.Selection{
+		&request.CommitSelect{
+			Field:     request.Field{Name: request.CommitsName},
+			Orderable: request.Orderable{OrderBy: immutable.Some(request.OrderBy{})},
+		},
+	}}})
+	requireReason(t, Classify(commitSource, root, resolver, nil), ReasonViewDefinitionOrder)
+}
+
+func TestClassifyIsDeterministic(t *testing.T) {
+	root, _, resolver := classifierCollections()
+	source := sourceFor(request.Select{
+		Filterable: request.Filterable{Filter: immutable.Some(request.Filter{Conditions: map[string]any{
+			request.FilterOpOr: []any{
+				map[string]any{"other": map[string]any{"name": map[string]any{"_eq": "x"}}},
+				map[string]any{"child": map[string]any{"name": map[string]any{"_eq": "y"}}},
+			},
+		}})},
+		ChildSelect: request.ChildSelect{Fields: []request.Selection{
+			&request.Select{Field: request.Field{Name: "other"}},
+			&request.Select{Field: request.Field{Name: "child"}},
+		},
+		}})
+
+	var expected string
+	for i := 0; i < 500; i++ {
+		err := Classify(source, root, resolver, nil)
+		requireReason(t, err, ReasonViewRelationPhase3)
+		if i == 0 {
+			expected = err.Error()
+		}
+		require.Equal(t, expected, err.Error())
+	}
+	var unsupported *UnsupportedError
+	require.ErrorAs(t, Classify(source, root, resolver, nil), &unsupported)
+	require.Equal(t, []string{"child"}, unsupported.Path)
+}
+
+func TestReasonHandlesWrappedErrors(t *testing.T) {
+	err := fmt.Errorf("classify view: %w", &UnsupportedError{
+		Code: ReasonViewSimilarity,
+		Path: []string{request.SimilarityFieldName},
+	})
+	code, ok := Reason(err)
+	require.True(t, ok)
+	require.Equal(t, ReasonViewSimilarity, code)
+
+	code, ok = Reason(errors.New("other"))
+	require.False(t, ok)
+	require.Empty(t, code)
+}
+
+func TestClassifyReturnsResolverErrors(t *testing.T) {
+	root, _, _ := classifierCollections()
+	expected := errors.New("resolver failed")
+	resolver := func(client.CollectionVersion, client.FieldKind) (client.CollectionVersion, bool, error) {
+		return client.CollectionVersion{}, false, expected
+	}
+	source := sourceFor(request.Select{ChildSelect: request.ChildSelect{Fields: []request.Selection{
+		&request.Select{Field: request.Field{Name: "child"}},
+	}}})
+
+	require.ErrorIs(t, Classify(source, root, resolver, nil), expected)
+}
+
+func sourceFor(query request.Select) client.QuerySource {
+	query.Field = request.Field{Name: "Root"}
+	return client.QuerySource{Query: query}
+}
+
+func scalarSource() client.QuerySource {
+	return sourceFor(request.Select{ChildSelect: request.ChildSelect{Fields: []request.Selection{
+		&request.Field{Name: "title"},
+	}}})
+}
+
+func aggregateSource(target *request.AggregateTarget) client.QuerySource {
+	return sourceFor(request.Select{ChildSelect: request.ChildSelect{Fields: []request.Selection{
+		&request.Aggregate{
+			Field:   request.Field{Name: request.CountFieldName},
+			Targets: []*request.AggregateTarget{target},
+		},
+	}}})
+}
+
+func classifierCollections() (client.CollectionVersion, client.CollectionVersion, RelatedResolver) {
+	grand := classifierGrandCollection()
+	root := client.CollectionVersion{
+		Name:         "Root",
+		CollectionID: "root",
+		Fields: []client.CollectionFieldDescription{
+			{Name: "title", Kind: client.FieldKind_STRING},
+			{Name: "age", Kind: client.FieldKind_INT},
+			{Name: "child", Kind: client.NewCollectionKind("child", false)},
+			{Name: "other", Kind: client.NewCollectionKind("child", false)},
+		},
+	}
+	child := client.CollectionVersion{
+		Name:         "Child",
+		CollectionID: "child",
+		Fields: []client.CollectionFieldDescription{
+			{Name: "name", Kind: client.FieldKind_STRING},
+			{Name: "grand", Kind: client.NewCollectionKind("grand", false)},
+		},
+	}
+	return root, child, collectionResolver(root, child, grand)
+}
+
+func classifierGrandCollection() client.CollectionVersion {
+	return client.CollectionVersion{
+		Name:         "Grand",
+		CollectionID: "grand",
+		Fields: []client.CollectionFieldDescription{
+			{Name: "name", Kind: client.FieldKind_STRING},
+		},
+	}
+}
+
+func collectionResolver(collections ...client.CollectionVersion) RelatedResolver {
+	return func(
+		host client.CollectionVersion,
+		kind client.FieldKind,
+	) (client.CollectionVersion, bool, error) {
+		switch typed := kind.(type) {
+		case *client.CollectionKind:
+			for _, collection := range collections {
+				if collection.CollectionID == typed.CollectionID {
+					return collection, true, nil
+				}
+			}
+		case *client.SelfKind:
+			if typed.RelativeID == "" {
+				return host, true, nil
+			}
+		}
+		return client.CollectionVersion{}, false, nil
+	}
+}
+
+func requireReason(t *testing.T, err error, expected ReasonCode) {
+	t.Helper()
+	require.Error(t, err)
+	actual, ok := Reason(err)
+	require.True(t, ok)
+	require.Equal(t, expected, actual)
+}

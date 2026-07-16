@@ -68,10 +68,15 @@ func (db *DB) addCollections(
 		parseResults[i].Definition = newCollections[i]
 	}
 
+	existingDefinitions, err := description.GetCollections(ctx, db.collectionRepository)
+	if err != nil {
+		return nil, err
+	}
+
 	err = db.validateNewCollection(
 		ctx,
-		slices.Concat(newCollections, existingVersions),
-		existingVersions,
+		slices.Concat(newCollections, existingDefinitions),
+		existingDefinitions,
 	)
 	if err != nil {
 		return nil, err
@@ -317,7 +322,21 @@ existingVersionLoop:
 		}
 	}
 
-	err = db.validateCollectionChanges(ctx, existingCols, newCollections)
+	validationCollections := newCollections
+	if migration.HasValue() {
+		validationCollections = slices.Clone(newCollections)
+		for i := range validationCollections {
+			_, exists := existingColsByID[validationCollections[i].VersionID]
+			if exists || !validationCollections[i].PreviousVersion.HasValue() {
+				continue
+			}
+			previous := validationCollections[i].PreviousVersion.Value()
+			previous.Transform = immutable.Some("")
+			validationCollections[i].PreviousVersion = immutable.Some(previous)
+		}
+	}
+
+	err = db.validateCollectionChanges(ctx, existingCols, validationCollections)
 	if err != nil {
 		return nil, err
 	}

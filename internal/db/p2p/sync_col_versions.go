@@ -213,9 +213,10 @@ func (p *P2P) syncCollectionVersion(
 		col.Name = *linkBlock.Delta.CollectionDefinitionDelta.Name
 	}
 
-	// Non-views must be materialized.  Views are synced as non-materialized - users
-	// can toggle this locally if they like.
+	// Non-views must be materialized. Views are synced with their local materialization
+	// flags disabled; users can enable them locally if they like.
 	col.IsMaterialized = !query.HasValue()
+	col.IsIncremental = false
 
 	err = description.SaveCollection(ctx, p.collectionRepository, col)
 	if err != nil {

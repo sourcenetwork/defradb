@@ -107,6 +107,9 @@ const (
 	errColNotMaterialized                  string = "non-materialized collections are not supported"
 	errColMutatingIsBranchable             string = "mutating IsBranchable is not supported"
 	errMaterializedViewAndACPNotSupported  string = "materialized views do not support ACP"
+	errIncrementalViewMissingQuery         string = "incremental materialization requires a view query"
+	errIncrementalViewNotMaterialized      string = "incremental views must be materialized"
+	errIncrementalViewCannotBeDisabled     string = "incremental views cannot be disabled"
 	errInvalidDefaultFieldValue            string = "default field value is invalid"
 	errDocIDNotFound                       string = "docID not found"
 	errCollectionRootNotFound              string = "collection root not found"
@@ -238,6 +241,9 @@ var (
 	ErrSelfReferenceWithoutSelf                  = errors.New(errSelfReferenceWithoutSelf)
 	ErrColNotMaterialized                        = errors.New(errColNotMaterialized)
 	ErrMaterializedViewAndACPNotSupported        = errors.New(errMaterializedViewAndACPNotSupported)
+	ErrIncrementalViewMissingQuery               = errors.New(errIncrementalViewMissingQuery)
+	ErrIncrementalViewNotMaterialized            = errors.New(errIncrementalViewNotMaterialized)
+	ErrIncrementalViewCannotBeDisabled           = errors.New(errIncrementalViewCannotBeDisabled)
 	ErrDocIDNotFound                             = errors.New(errDocIDNotFound)
 	ErrCollectionRootNotFound                    = errors.New(errCollectionRootNotFound)
 	ErrColMutatingIsBranchable                   = errors.New(errColMutatingIsBranchable)
@@ -823,6 +829,18 @@ func NewErrMaterializedViewAndACPNotSupported(collection string) error {
 		errMaterializedViewAndACPNotSupported,
 		errors.NewKV("Collection", collection),
 	)
+}
+
+func NewErrIncrementalViewMissingQuery(collection string) error {
+	return errors.New(errIncrementalViewMissingQuery, errors.NewKV("Collection", collection))
+}
+
+func NewErrIncrementalViewNotMaterialized(collection string) error {
+	return errors.New(errIncrementalViewNotMaterialized, errors.NewKV("Collection", collection))
+}
+
+func NewErrIncrementalViewCannotBeDisabled(collection string) error {
+	return errors.New(errIncrementalViewCannotBeDisabled, errors.NewKV("Collection", collection))
 }
 
 func NewErrDefaultFieldValueInvalid(collection string, inner error) error {

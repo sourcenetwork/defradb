@@ -170,6 +170,7 @@ func fromAstDefinition(
 	})
 
 	isMaterialized := immutable.None[bool]()
+	var isIncremental bool
 	var isBranchable bool
 	for _, directive := range def.Directives {
 		switch directive.Name.Value {
@@ -188,20 +189,20 @@ func fromAstDefinition(
 			policyDescription = immutable.Some(policy)
 
 		case types.MaterializedDirectiveLabel:
-			if isMaterialized.Value() {
-				continue
-			}
-
 			explicitIsMaterialized := immutable.None[bool]()
 			for _, arg := range directive.Arguments {
-				if arg.Name.Value == types.MaterializedDirectivePropIf {
-					explicitIsMaterialized = immutable.Some(arg.Value.GetValue().(bool))
-					break
+				switch arg.Name.Value {
+				case types.MaterializedDirectivePropIf:
+					explicitIsMaterialized = immutable.Some(
+						isMaterialized.Value() || arg.Value.GetValue().(bool),
+					)
+				case types.MaterializedDirectivePropIncremental:
+					isIncremental = isIncremental || arg.Value.GetValue().(bool)
 				}
 			}
 
 			if explicitIsMaterialized.HasValue() {
-				isMaterialized = immutable.Some(isMaterialized.Value() || explicitIsMaterialized.Value())
+				isMaterialized = explicitIsMaterialized
 			} else {
 				isMaterialized = immutable.Some(true)
 			}
@@ -230,6 +231,7 @@ func fromAstDefinition(
 			Policy:           policyDescription,
 			Fields:           collectionFieldDescriptions,
 			IsMaterialized:   !isMaterialized.HasValue() || isMaterialized.Value(),
+			IsIncremental:    isIncremental,
 			IsBranchable:     isBranchable,
 			IsEmbeddedOnly:   def.IsInterface,
 			IsActive:         true,
