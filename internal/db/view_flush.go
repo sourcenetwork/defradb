@@ -94,6 +94,7 @@ func (db *DB) flushViews(ctx context.Context, ids []uint32) error {
 			return err
 		}
 
+		db.viewTxnGate.RLock()
 		txn := datastore.NewTxnFrom(
 			db.rootstore,
 			db.lockSet,
@@ -103,6 +104,7 @@ func (db *DB) flushViews(ctx context.Context, ids []uint32) error {
 		)
 		caughtUp, checkErr := selectedViewsCaughtUp(ctx, txn.Systemstore(), entries)
 		txn.Discard()
+		db.viewTxnGate.RUnlock()
 		if checkErr != nil {
 			return checkErr
 		}
@@ -142,6 +144,9 @@ func (db *DB) repairView(ctx context.Context, id uint32) error {
 	if err != nil {
 		return err
 	}
+	db.viewTxnGate.RLock()
+	defer db.viewTxnGate.RUnlock()
+
 	txn := datastore.NewTxnFrom(
 		db.rootstore,
 		db.lockSet,

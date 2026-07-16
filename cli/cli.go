@@ -117,6 +117,9 @@ func NewDefraCommand(ctx context.Context) *cobra.Command {
 	view.AddCommand(
 		MakeViewAddCommand(ctx),
 		MakeViewRefreshCommand(ctx),
+		MakeViewStatusCommand(ctx),
+		MakeViewRepairCommand(ctx),
+		MakeViewFlushCommand(ctx),
 	)
 
 	index := MakeIndexCommand(ctx)

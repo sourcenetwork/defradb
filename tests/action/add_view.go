@@ -20,6 +20,7 @@ import (
 	"github.com/sourcenetwork/defradb/client"
 	"github.com/sourcenetwork/defradb/client/options"
 	"github.com/sourcenetwork/defradb/internal/request/graphql/schema/types"
+	"github.com/sourcenetwork/defradb/internal/views"
 	"github.com/sourcenetwork/defradb/tests/state"
 	"github.com/sourcenetwork/immutable"
 )
@@ -67,13 +68,27 @@ func (a *AddView) Execute() {
 
 	switch {
 	case strings.Contains(sdl, "@materialized(if: false)"):
-		if a.s.ViewType == state.MaterializedViewType {
+		switch a.s.ViewType {
+		case state.MaterializedViewType:
 			sdl = strings.ReplaceAll(sdl, "@materialized(if: false)", "@materialized(if: true)")
+		case state.IncrementalViewType:
+			sdl = strings.ReplaceAll(
+				sdl,
+				"@materialized(if: false)",
+				"@materialized(if: true, incremental: true)",
+			)
 		}
 
 	case strings.Contains(sdl, "@materialized(if: true)"):
-		if a.s.ViewType == state.CachelessViewType {
+		switch a.s.ViewType {
+		case state.CachelessViewType:
 			sdl = strings.ReplaceAll(sdl, "@materialized(if: true)", "@materialized(if: false)")
+		case state.IncrementalViewType:
+			sdl = strings.ReplaceAll(
+				sdl,
+				"@materialized(if: true)",
+				"@materialized(if: true, incremental: true)",
+			)
 		}
 
 	default:
@@ -90,13 +105,15 @@ func (a *AddView) Execute() {
 		}
 
 		squigglyIndex := typeIndex + subStrSquigglyIndex
+		materializedArgs := fmt.Sprintf("(if: %t) ", a.s.ViewType == state.MaterializedViewType)
+		if a.s.ViewType == state.IncrementalViewType {
+			materializedArgs = "(if: true, incremental: true) "
+		}
 		sdl = strings.Join([]string{
 			sdl[:squigglyIndex],
 			"@",
 			types.MaterializedDirectiveLabel,
-			"(if: ",
-			fmt.Sprint(a.s.ViewType == state.MaterializedViewType),
-			") ",
+			materializedArgs,
 			sdl[squigglyIndex:],
 			"",
 		}, "")
@@ -133,6 +150,13 @@ func (a *AddView) Execute() {
 			appendCollectionVersion(a.s, result.VersionID)
 		}
 
+		if a.s.ViewType == state.IncrementalViewType && err != nil {
+			if reason, ok := incrementalClassifierReason(err); ok {
+				a.s.SkipTest = fmt.Sprintf("incremental view classifier rejected definition: %s", reason)
+				a.s.T.Skip(a.s.SkipTest)
+				return
+			}
+		}
 		expectedErrorRaised := assertError(a.s.T, err, a.ExpectedError)
 
 		assertExpectedErrorRaised(a.s.T, a.ExpectedError, expectedErrorRaised)
@@ -141,4 +165,40 @@ func (a *AddView) Execute() {
 	if !a.TransactionID.HasValue() {
 		RefreshCollections(a.s)
 	}
+}
+
+func incrementalClassifierReason(err error) (string, bool) {
+	if reason, ok := views.Reason(err); ok {
+		return string(reason), true
+	}
+
+	reasons := [...]views.ReasonCode{
+		views.ReasonViewDefinitionOrder,
+		views.ReasonViewDefinitionLimit,
+		views.ReasonViewDefinitionOffset,
+		views.ReasonViewGroupedRelation,
+		views.ReasonViewAggregateRelationFilter,
+		views.ReasonViewAggregateTargetOrder,
+		views.ReasonViewAggregateTargetLimit,
+		views.ReasonViewAggregateTargetOffset,
+		views.ReasonViewSource,
+		views.ReasonViewVersion,
+		views.ReasonViewCIDTarget,
+		views.ReasonViewDocIDTarget,
+		views.ReasonViewShowDeleted,
+		views.ReasonViewLens,
+		views.ReasonViewSimilarity,
+		views.ReasonViewSourcePolicy,
+		views.ReasonViewRelationPhase3,
+		views.ReasonViewGroupByPhase3,
+		views.ReasonViewAggregatePhase3,
+	}
+	errorText := err.Error()
+	for _, reason := range reasons {
+		code := string(reason)
+		if strings.Contains(errorText, code+":") || strings.HasSuffix(errorText, code) {
+			return code, true
+		}
+	}
+	return "", false
 }

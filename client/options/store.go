@@ -338,6 +338,17 @@ func RefreshViews() *GetCollectionsOptionsBuilder {
 	return &GetCollectionsOptionsBuilder{}
 }
 
+// ViewOptions contains selection options for view lifecycle operations.
+type ViewOptions = GetCollectionsOptions
+
+// ViewOptionsBuilder is a builder for ViewOptions.
+type ViewOptionsBuilder = GetCollectionsOptionsBuilder
+
+// Views creates a new ViewOptionsBuilder instance.
+func Views() *ViewOptionsBuilder {
+	return &ViewOptionsBuilder{}
+}
+
 // GetCollectionByNameOptions contains options for GetCollectionByName operation.
 type GetCollectionByNameOptions struct {
 	// Identity is the identity of the actor performing the operation.

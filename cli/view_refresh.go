@@ -14,9 +14,6 @@ import (
 	"context"
 
 	"github.com/spf13/cobra"
-
-	"github.com/sourcenetwork/defradb/client/options"
-	"github.com/sourcenetwork/defradb/internal/identity"
 )
 
 func MakeViewRefreshCommand(ctx context.Context) *cobra.Command {
@@ -32,29 +29,8 @@ items from that cache.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cliClient := mustGetContextCLIClient(cmd)
 
-			name, _ := cmd.Flags().GetString("collection-name")
-			collectionID, _ := cmd.Flags().GetString("collection-id")
-			versionID, _ := cmd.Flags().GetString("version-id")
-			getInactive, _ := cmd.Flags().GetBool("get-inactive")
-
-			opt := options.WithIdentity(options.RefreshViews(), identity.FromContext(cmd.Context()))
-			if versionID != "" {
-				opt.SetVersionID(versionID)
-			}
-			if collectionID != "" {
-				opt.SetCollectionID(collectionID)
-			}
-			if name != "" {
-				opt.SetCollectionName(name)
-			}
-			if getInactive {
-				opt.SetGetInactive(getInactive)
-			}
-
-			return cliClient.RefreshViews(
-				cmd.Context(),
-				opt,
-			)
+			opt := getViewSelectorOptions(cmd)
+			return cliClient.RefreshViews(cmd.Context(), opt)
 		},
 	}
 

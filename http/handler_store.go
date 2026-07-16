@@ -11,6 +11,7 @@
 package http
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -450,6 +451,79 @@ func (h *storeHandler) RefreshViews(rw http.ResponseWriter, req *http.Request) {
 	rw.WriteHeader(http.StatusOK)
 }
 
+func (h *storeHandler) ListViewStatus(rw http.ResponseWriter, req *http.Request) {
+	if _, hadTxn := datastore.CtxTryGetClientTxn(req.Context()); hadTxn {
+		responseJSON(rw, http.StatusBadRequest, errorResponse{ErrViewOperationInTransaction})
+		return
+	}
+
+	opt, err := viewOptionsFromRequest(req)
+	if err != nil {
+		responseJSON(rw, http.StatusBadRequest, errorResponse{err})
+		return
+	}
+	status, err := mustGetContextClientDB(req).ListViewStatus(req.Context(), opt)
+	if err != nil {
+		responseJSON(rw, httpStatusFromError(err), errorResponse{err})
+		return
+	}
+	responseJSON(rw, http.StatusOK, status)
+}
+
+func (h *storeHandler) RepairViews(rw http.ResponseWriter, req *http.Request) {
+	h.runViewOperation(rw, req, mustGetContextClientDB(req).RepairViews)
+}
+
+func (h *storeHandler) FlushViews(rw http.ResponseWriter, req *http.Request) {
+	h.runViewOperation(rw, req, mustGetContextClientDB(req).FlushViews)
+}
+
+func (h *storeHandler) runViewOperation(
+	rw http.ResponseWriter,
+	req *http.Request,
+	operation func(context.Context, ...options.Enumerable[options.ViewOptions]) error,
+) {
+	if _, hadTxn := datastore.CtxTryGetClientTxn(req.Context()); hadTxn {
+		responseJSON(rw, http.StatusBadRequest, errorResponse{ErrViewOperationInTransaction})
+		return
+	}
+
+	opt, err := viewOptionsFromRequest(req)
+	if err != nil {
+		responseJSON(rw, http.StatusBadRequest, errorResponse{err})
+		return
+	}
+	if err := operation(req.Context(), opt); err != nil {
+		responseJSON(rw, httpStatusFromError(err), errorResponse{err})
+		return
+	}
+	rw.WriteHeader(http.StatusOK)
+}
+
+func viewOptionsFromRequest(req *http.Request) (*options.ViewOptionsBuilder, error) {
+	opt := options.WithIdentity(options.Views(), identity.FromContext(req.Context()))
+	if req.URL.Query().Has("name") {
+		opt.SetCollectionName(req.URL.Query().Get("name"))
+	}
+	if req.URL.Query().Has("version_id") {
+		opt.SetVersionID(req.URL.Query().Get("version_id"))
+	}
+	if req.URL.Query().Has("collection_id") {
+		opt.SetCollectionID(req.URL.Query().Get("collection_id"))
+	}
+	if req.URL.Query().Has("collection_set_id") {
+		opt.SetCollectionSetID(req.URL.Query().Get("collection_set_id"))
+	}
+	if req.URL.Query().Has("get_inactive") {
+		getInactive, err := strconv.ParseBool(req.URL.Query().Get("get_inactive"))
+		if err != nil {
+			return nil, err
+		}
+		opt.SetGetInactive(getInactive)
+	}
+	return opt, nil
+}
+
 func (h *storeHandler) ListIndexes(rw http.ResponseWriter, req *http.Request) {
 	db := mustGetContextClientDB(req)
 
@@ -843,6 +917,9 @@ func (h *storeHandler) bindRoutes(router *Router) {
 	collectionIDQueryParam := openapi3.NewQueryParameter("collection_id").
 		WithDescription("Collection ID").
 		WithSchema(openapi3.NewStringSchema())
+	collectionSetIDQueryParam := openapi3.NewQueryParameter("collection_set_id").
+		WithDescription("Collection set ID").
+		WithSchema(openapi3.NewStringSchema())
 	collectionVersionIdQueryParam := openapi3.NewQueryParameter("version_id").
 		WithDescription("Collection version ID").
 		WithSchema(openapi3.NewStringSchema())
@@ -885,6 +962,75 @@ func (h *storeHandler) bindRoutes(router *Router) {
 	refreshView.Responses = openapi3.NewResponses()
 	refreshView.Responses.Set("200", successResponse)
 	refreshView.Responses.Set("400", errorResponse)
+
+	viewPendingSchema := openapi3.NewObjectSchema().
+		WithProperty("dirty", openapi3.NewInt64Schema()).
+		WithProperty("invalidations", openapi3.NewInt64Schema()).
+		WithProperty("continuations", openapi3.NewInt64Schema()).
+		WithProperty("assemblies", openapi3.NewInt64Schema()).
+		WithProperty("scans", openapi3.NewInt64Schema()).
+		WithProperty("bytes", openapi3.NewInt64Schema()).
+		WithProperty("oldestUnixMilli", openapi3.NewInt64Schema())
+	viewBuildSchema := openapi3.NewObjectSchema().
+		WithProperty("sourcesDone", openapi3.NewInt64Schema()).
+		WithProperty("sourcesTotal", openapi3.NewInt64Schema())
+	viewStatusSchema := openapi3.NewObjectSchema().
+		WithProperty("name", openapi3.NewStringSchema()).
+		WithProperty("collectionID", openapi3.NewStringSchema()).
+		WithProperty("versionID", openapi3.NewStringSchema()).
+		WithProperty("isIncremental", openapi3.NewBoolSchema()).
+		WithProperty("lifecycle", openapi3.NewStringSchema()).
+		WithProperty("reason", openapi3.NewStringSchema()).
+		WithProperty("fingerprint", openapi3.NewStringSchema()).
+		WithProperty("classifierReason", openapi3.NewStringSchema()).
+		WithProperty("pending", viewPendingSchema).
+		WithProperty("evaluationErrors", openapi3.NewInt64Schema()).
+		WithProperty("stepCount", openapi3.NewInt64Schema()).
+		WithProperty("build", viewBuildSchema)
+	viewStatusResponse := openapi3.NewResponse().
+		WithDescription("Lifecycle status for selected views").
+		WithJSONSchema(openapi3.NewArraySchema().WithItems(viewStatusSchema))
+
+	listViewStatus := openapi3.NewOperation()
+	listViewStatus.OperationID = "list_view_status"
+	listViewStatus.Description = "List lifecycle status for selected views."
+	listViewStatus.Tags = []string{"view"}
+	listViewStatus.AddParameter(collectionNameQueryParam)
+	listViewStatus.AddParameter(collectionIDQueryParam)
+	listViewStatus.AddParameter(collectionSetIDQueryParam)
+	listViewStatus.AddParameter(collectionVersionIdQueryParam)
+	listViewStatus.AddParameter(collectionGetInactiveQueryParam)
+	listViewStatus.AddResponse(200, viewStatusResponse)
+	listViewStatus.Responses.Set("400", errorResponse)
+
+	repairViews := openapi3.NewOperation()
+	repairViews.OperationID = "repair_views"
+	repairViews.Description = "Schedule a rebuild for selected incremental views."
+	repairViews.Tags = []string{"view"}
+	repairViews.AddParameter(collectionNameQueryParam)
+	repairViews.AddParameter(collectionIDQueryParam)
+	repairViews.AddParameter(collectionSetIDQueryParam)
+	repairViews.AddParameter(collectionVersionIdQueryParam)
+	repairViews.AddParameter(collectionGetInactiveQueryParam)
+	repairViews.Responses = openapi3.NewResponses()
+	repairViews.Responses.Set("200", successResponse)
+	repairViews.Responses.Set("400", errorResponse)
+	repairViews.Responses.Set("409", errorResponse)
+
+	flushViews := openapi3.NewOperation()
+	flushViews.OperationID = "flush_views"
+	flushViews.Description = "Wait for selected incremental views to catch up."
+	flushViews.Tags = []string{"view"}
+	flushViews.AddParameter(collectionNameQueryParam)
+	flushViews.AddParameter(collectionIDQueryParam)
+	flushViews.AddParameter(collectionSetIDQueryParam)
+	flushViews.AddParameter(collectionVersionIdQueryParam)
+	flushViews.AddParameter(collectionGetInactiveQueryParam)
+	flushViews.Responses = openapi3.NewResponses()
+	flushViews.Responses.Set("200", successResponse)
+	flushViews.Responses.Set("400", errorResponse)
+	flushViews.Responses.Set("408", errorResponse)
+	flushViews.Responses.Set("409", errorResponse)
 
 	patchCollectionRequest := openapi3.NewRequestBody().
 		WithJSONSchemaRef(patchCollectionRequestSchema)
@@ -1114,6 +1260,9 @@ func (h *storeHandler) bindRoutes(router *Router) {
 	router.AddRoute("/collections/migrations", http.MethodPost, setMigration, h.SetMigration)
 	router.AddRoute("/view", http.MethodPost, views, h.AddView)
 	router.AddRoute("/view/refresh", http.MethodPost, refreshView, h.RefreshViews)
+	router.AddRoute("/view/status", http.MethodGet, listViewStatus, h.ListViewStatus)
+	router.AddRoute("/view/repair", http.MethodPost, repairViews, h.RepairViews)
+	router.AddRoute("/view/flush", http.MethodPost, flushViews, h.FlushViews)
 	router.AddRoute("/graphql", http.MethodGet, getGraphQL, h.ExecRequest)
 	router.AddRoute("/graphql", http.MethodPost, postGraphQL, h.ExecRequest)
 	router.AddRoute("/debug/dump", http.MethodGet, debugDump, h.PrintDump)

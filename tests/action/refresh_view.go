@@ -86,24 +86,30 @@ func (a *RefreshViews) Execute() {
 	}
 }
 
-// refreshViews refreshes views for all collection names in state.
-// This is used by the Request action when view type is materialized.
+// refreshViews refreshes or flushes views for all collection names in state.
+// This is used by the Request action before asserting view results.
 func refreshViews(
 	s *state.State,
 	node *state.NodeState,
 	identity immutable.Option[acpIdentity.Identity],
 	expectedError string,
 ) bool {
-	if s.ViewType != state.MaterializedViewType {
+	if s.ViewType == state.CachelessViewType {
 		return false
+	}
+	if s.ViewType == state.IncrementalViewType {
+		opts := options.Views()
+		if identity.HasValue() {
+			opts.SetIdentity(identity.Value())
+		}
+		return assertError(s.T, node.FlushViews(s.Ctx, opts), expectedError)
 	}
 	for _, colName := range s.CollectionNames {
 		opts := options.RefreshViews().SetCollectionName(colName)
 		if identity.HasValue() {
 			opts.SetIdentity(identity.Value())
 		}
-		err := node.RefreshViews(s.Ctx, opts)
-		if assertError(s.T, err, expectedError) {
+		if assertError(s.T, node.RefreshViews(s.Ctx, opts), expectedError) {
 			return true
 		}
 	}

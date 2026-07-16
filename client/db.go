@@ -36,6 +36,18 @@ type TxnStore interface {
 	//
 	// It may be used with other functions in the client package. It is not threadsafe.
 	NewTxn(readOnly bool) (Txn, error)
+
+	// ListViewStatus returns the lifecycle status of the selected views.
+	ListViewStatus(
+		ctx context.Context,
+		opts ...options.Enumerable[options.ViewOptions],
+	) ([]ViewStatus, error)
+
+	// RepairViews schedules a rebuild of the selected incremental views.
+	RepairViews(ctx context.Context, opts ...options.Enumerable[options.ViewOptions]) error
+
+	// FlushViews waits until the selected incremental views are caught up or the context ends.
+	FlushViews(ctx context.Context, opts ...options.Enumerable[options.ViewOptions]) error
 }
 
 type Store interface {
@@ -267,8 +279,8 @@ type Store interface {
 	// The transform will execute after the query has run. It is not limited to just transforming
 	// the input documents - it may also yield new ones, or filter out those passed in from the underlying query.
 	//
-	// If the view being added is materialized, the results will be generated and cached during this call.  This
-	// may take some time if the dataset is large.
+	// If the view being added is manually materialized, the results will be generated and cached during this call.
+	// Incrementally materialized views build asynchronously and can be awaited with [TxnStore.FlushViews].
 	AddView(
 		ctx context.Context,
 		gqlQuery string,

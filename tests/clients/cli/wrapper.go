@@ -544,6 +544,63 @@ func (w *Wrapper) RefreshViews(ctx context.Context, opts ...options.Enumerable[o
 	return err
 }
 
+func (w *Wrapper) ListViewStatus(
+	ctx context.Context,
+	opts ...options.Enumerable[options.ViewOptions],
+) ([]client.ViewStatus, error) {
+	args := []string{"client", "view", "status"}
+	opt := utils.NewOptions(opts...)
+	args = appendViewSelectorArgs(args, opt)
+	args = appendIdentityArg(args, opt.GetIdentity())
+
+	data, err := w.cmd.execute(ctx, args)
+	if err != nil {
+		return nil, err
+	}
+	var statuses []client.ViewStatus
+	if err := json.Unmarshal(data, &statuses); err != nil {
+		return nil, err
+	}
+	return statuses, nil
+}
+
+func (w *Wrapper) RepairViews(ctx context.Context, opts ...options.Enumerable[options.ViewOptions]) error {
+	args := []string{"client", "view", "repair"}
+	opt := utils.NewOptions(opts...)
+	args = appendViewSelectorArgs(args, opt)
+	args = appendIdentityArg(args, opt.GetIdentity())
+	_, err := w.cmd.execute(ctx, args)
+	return err
+}
+
+func (w *Wrapper) FlushViews(ctx context.Context, opts ...options.Enumerable[options.ViewOptions]) error {
+	args := []string{"client", "view", "flush"}
+	opt := utils.NewOptions(opts...)
+	args = appendViewSelectorArgs(args, opt)
+	args = appendIdentityArg(args, opt.GetIdentity())
+	_, err := w.cmd.execute(ctx, args)
+	return err
+}
+
+func appendViewSelectorArgs(args []string, opt *options.ViewOptions) []string {
+	if opt.CollectionName.HasValue() {
+		args = append(args, "--collection-name", opt.CollectionName.Value())
+	}
+	if opt.VersionID.HasValue() {
+		args = append(args, "--version-id", opt.VersionID.Value())
+	}
+	if opt.CollectionID.HasValue() {
+		args = append(args, "--collection-id", opt.CollectionID.Value())
+	}
+	if opt.CollectionSetID.HasValue() {
+		args = append(args, "--collection-set-id", opt.CollectionSetID.Value())
+	}
+	if opt.GetInactive.HasValue() {
+		args = append(args, "--get-inactive", strconv.FormatBool(opt.GetInactive.Value()))
+	}
+	return args
+}
+
 func (w *Wrapper) SetMigration(
 	ctx context.Context, config client.LensConfig, opts ...options.Enumerable[options.SetMigrationOptions],
 ) (string, error) {

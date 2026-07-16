@@ -11,6 +11,7 @@
 package http
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -31,6 +32,9 @@ const (
 	errMissingRequiredParameter string = "required parameter %s is missing"
 	errCollectionNotFound       string = "collection not found"
 	errNoHostInURL              string = "could not derive a host from the url"
+	errCodeViewDegraded         string = "view_degraded"
+	errCodeViewNotIncremental   string = "view_not_incremental"
+	errCodeViewInactive         string = "view_inactive"
 )
 
 // Errors returnable from this package.
@@ -51,6 +55,7 @@ var (
 	ErrInvalidSubscriptionTransport = errors.New("invalid subscription transport")
 	ErrInvalidGraphQLRequest        = errors.New("invalid graphql request")
 	ErrInvalidTTL                   = errors.New("invalid ttl value")
+	ErrViewOperationInTransaction   = errors.New("view lifecycle operations cannot run in a transaction")
 )
 
 type errorResponse struct {
@@ -58,7 +63,11 @@ type errorResponse struct {
 }
 
 func (e errorResponse) MarshalJSON() ([]byte, error) {
-	return json.Marshal(map[string]any{"error": e.Error.Error()})
+	response := map[string]any{"error": e.Error.Error()}
+	if code := viewErrorCode(e.Error); code != "" {
+		response["code"] = code
+	}
+	return json.Marshal(response)
 }
 
 // gqlErrorResponse is the GraphQL-over-HTTP compliant error envelope used by
@@ -87,12 +96,36 @@ func (e *errorResponse) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &out); err != nil {
 		return err
 	}
+	switch out["code"] {
+	case errCodeViewDegraded:
+		e.Error = client.ErrViewDegraded
+		return nil
+	case errCodeViewNotIncremental:
+		e.Error = client.ErrViewNotIncremental
+		return nil
+	case errCodeViewInactive:
+		e.Error = db.ErrViewInactive
+		return nil
+	}
 	if msg, ok := out["error"].(string); ok {
 		e.Error = client.ReviveError(msg)
 	} else {
 		e.Error = fmt.Errorf("%s", out)
 	}
 	return nil
+}
+
+func viewErrorCode(err error) string {
+	switch {
+	case errors.Is(err, client.ErrViewDegraded):
+		return errCodeViewDegraded
+	case errors.Is(err, client.ErrViewNotIncremental):
+		return errCodeViewNotIncremental
+	case errors.Is(err, db.ErrViewInactive):
+		return errCodeViewInactive
+	default:
+		return ""
+	}
 }
 
 func NewErrFailedToGetContext(contextType string) error {
@@ -132,6 +165,10 @@ func NewErrNoHostInURL(rawURL string) error {
 
 // httpStatusFromError maps known error types to appropriate HTTP status codes.
 func httpStatusFromError(err error) int {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return http.StatusRequestTimeout
+	}
+
 	// 401 Unauthorized
 	if errors.Is(err, client.ErrNotAuthorizedToPerformOperation) {
 		return http.StatusUnauthorized
@@ -167,6 +204,9 @@ func httpStatusFromError(err error) int {
 		errors.Is(err, db.ErrEncryptedIndexAlreadyExists) ||
 		errors.Is(err, db.ErrReplicatorExists) ||
 		errors.Is(err, db.ErrMultipleActiveCollectionVersions) ||
+		errors.Is(err, client.ErrViewDegraded) ||
+		errors.Is(err, client.ErrViewNotIncremental) ||
+		errors.Is(err, db.ErrViewInactive) ||
 		errors.Is(err, corekv.ErrTxnConflict) {
 		return http.StatusConflict
 	}

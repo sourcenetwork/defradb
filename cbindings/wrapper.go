@@ -801,6 +801,20 @@ func (w *CWrapper) RefreshViews(ctx context.Context, opts ...options.Enumerable[
 	}
 	return nil
 }
+func (w *CWrapper) ListViewStatus(
+	ctx context.Context,
+	opts ...options.Enumerable[options.ViewOptions],
+) ([]client.ViewStatus, error) {
+	return w.node.DB.ListViewStatus(ctx, opts...)
+}
+
+func (w *CWrapper) RepairViews(ctx context.Context, opts ...options.Enumerable[options.ViewOptions]) error {
+	return w.node.DB.RepairViews(ctx, opts...)
+}
+
+func (w *CWrapper) FlushViews(ctx context.Context, opts ...options.Enumerable[options.ViewOptions]) error {
+	return w.node.DB.FlushViews(ctx, opts...)
+}
 
 func (w *CWrapper) ListActions(
 	ctx context.Context,

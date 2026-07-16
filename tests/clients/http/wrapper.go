@@ -336,6 +336,21 @@ func (w *Wrapper) RefreshViews(ctx context.Context, opts ...options.Enumerable[o
 	return w.client.RefreshViews(ctx, opts...)
 }
 
+func (w *Wrapper) ListViewStatus(
+	ctx context.Context,
+	opts ...options.Enumerable[options.ViewOptions],
+) ([]client.ViewStatus, error) {
+	return w.client.ListViewStatus(ctx, opts...)
+}
+
+func (w *Wrapper) RepairViews(ctx context.Context, opts ...options.Enumerable[options.ViewOptions]) error {
+	return w.client.RepairViews(ctx, opts...)
+}
+
+func (w *Wrapper) FlushViews(ctx context.Context, opts ...options.Enumerable[options.ViewOptions]) error {
+	return w.client.FlushViews(ctx, opts...)
+}
+
 func (w *Wrapper) SetMigration(
 	ctx context.Context, config client.LensConfig, opts ...options.Enumerable[options.SetMigrationOptions],
 ) (string, error) {

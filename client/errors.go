@@ -107,6 +107,8 @@ var (
 	ErrNullValueForNonNillableField          = errors.New(errNullValueForNonNillableField)
 	ErrMissingRequiredField                  = errors.New(errMissingRequiredField)
 	ErrTransactionNotFound                   = errors.New(errTransactionNotFound)
+	ErrViewDegraded                          = errors.New("view degraded")
+	ErrViewNotIncremental                    = errors.New("view is not incremental")
 )
 
 // NewErrFieldNotExist returns an error indicating that the given field does not exist.
@@ -260,6 +262,10 @@ func ReviveError(message string) error {
 		return ErrDocumentNotFoundOrNotAuthorized
 	case corekv.ErrTxnConflict.Error():
 		return corekv.ErrTxnConflict
+	case ErrViewDegraded.Error():
+		return ErrViewDegraded
+	case ErrViewNotIncremental.Error():
+		return ErrViewNotIncremental
 	default:
 		return fmt.Errorf("%s", message)
 	}

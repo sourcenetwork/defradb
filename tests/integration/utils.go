@@ -69,6 +69,7 @@ type ViewType = state.ViewType
 const (
 	CachelessViewType    = state.CachelessViewType
 	MaterializedViewType = state.MaterializedViewType
+	IncrementalViewType  = state.IncrementalViewType
 )
 
 var (

@@ -177,6 +177,7 @@ func TestViewStepReader_SnapshotDoesNotObserveLaterCommit(t *testing.T) {
 		t.Run(factory.name, func(t *testing.T) {
 			ctx := context.Background()
 			db := newViewStepTestDB(t, ctx, factory)
+			db.viewWorker.stop()
 			key := []byte("/view-step/snapshot")
 			require.NoError(t, db.commitViewMutations(ctx, []views.Mutation{{Key: key, Value: []byte("old")}}))
 

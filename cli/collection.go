@@ -79,6 +79,7 @@ func MakeCollectionCommand(ctx context.Context) *cobra.Command {
 func setCollectionSelectorFlags(cmd *cobra.Command) {
 	cmd.Flags().String("collection-name", "", "Collection name")
 	cmd.Flags().String("collection-id", "", "Collection ID")
+	cmd.Flags().String("collection-set-id", "", "Collection set ID")
 	cmd.Flags().String("version-id", "", "Collection version ID")
 	cmd.Flags().Bool("get-inactive", false, "Get inactive collections as well as active")
 }
@@ -86,6 +87,7 @@ func setCollectionSelectorFlags(cmd *cobra.Command) {
 func getCollectionSelectorOptions(cmd *cobra.Command) *options.GetCollectionsOptionsBuilder {
 	name, _ := cmd.Flags().GetString("collection-name")
 	collectionID, _ := cmd.Flags().GetString("collection-id")
+	collectionSetID, _ := cmd.Flags().GetString("collection-set-id")
 	versionID, _ := cmd.Flags().GetString("version-id")
 	getInactive, _ := cmd.Flags().GetBool("get-inactive")
 
@@ -95,6 +97,9 @@ func getCollectionSelectorOptions(cmd *cobra.Command) *options.GetCollectionsOpt
 	}
 	if collectionID != "" {
 		opt.SetCollectionID(collectionID)
+	}
+	if collectionSetID != "" {
+		opt.SetCollectionSetID(collectionSetID)
 	}
 	if name != "" {
 		opt.SetCollectionName(name)

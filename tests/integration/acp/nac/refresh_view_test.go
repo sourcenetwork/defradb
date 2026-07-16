@@ -33,6 +33,9 @@ func TestNAC_GatesRefreshView_AuthorizedIdentity_AllowAccess(t *testing.T) {
 			&action.RefreshViews{
 				Identity: testUtils.ClientIdentity(1),
 			},
+			&action.ListViewStatus{Identity: testUtils.ClientIdentity(1)},
+			&action.RepairViews{Identity: testUtils.ClientIdentity(1)},
+			&action.FlushViews{Identity: testUtils.ClientIdentity(1)},
 		},
 	}
 
@@ -54,6 +57,18 @@ func TestNAC_GatesRefreshView_NoIdentity_NotAuthorizedError(t *testing.T) {
 				Identity:      testUtils.NoIdentity(),
 				ExpectedError: testUtils.FormatExpectedErrorWithPermission(acpTypes.NodeRefreshViewPerm),
 			},
+			&action.ListViewStatus{
+				Identity:      testUtils.NoIdentity(),
+				ExpectedError: testUtils.FormatExpectedErrorWithPermission(acpTypes.NodeRefreshViewPerm),
+			},
+			&action.RepairViews{
+				Identity:      testUtils.NoIdentity(),
+				ExpectedError: testUtils.FormatExpectedErrorWithPermission(acpTypes.NodeRefreshViewPerm),
+			},
+			&action.FlushViews{
+				Identity:      testUtils.NoIdentity(),
+				ExpectedError: testUtils.FormatExpectedErrorWithPermission(acpTypes.NodeRefreshViewPerm),
+			},
 		},
 	}
 
@@ -72,6 +87,18 @@ func TestNAC_GatesRefreshView_WrongIdentity_NotAuthorizedError(t *testing.T) {
 
 			// Wrong user/identity will also not be authorized.
 			&action.RefreshViews{
+				Identity:      testUtils.ClientIdentity(2),
+				ExpectedError: testUtils.FormatExpectedErrorWithPermission(acpTypes.NodeRefreshViewPerm),
+			},
+			&action.ListViewStatus{
+				Identity:      testUtils.ClientIdentity(2),
+				ExpectedError: testUtils.FormatExpectedErrorWithPermission(acpTypes.NodeRefreshViewPerm),
+			},
+			&action.RepairViews{
+				Identity:      testUtils.ClientIdentity(2),
+				ExpectedError: testUtils.FormatExpectedErrorWithPermission(acpTypes.NodeRefreshViewPerm),
+			},
+			&action.FlushViews{
 				Identity:      testUtils.ClientIdentity(2),
 				ExpectedError: testUtils.FormatExpectedErrorWithPermission(acpTypes.NodeRefreshViewPerm),
 			},

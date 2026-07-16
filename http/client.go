@@ -319,6 +319,77 @@ func (c *Client) RefreshViews(ctx context.Context, opts ...options.Enumerable[op
 	return err
 }
 
+func (c *Client) ListViewStatus(
+	ctx context.Context,
+	opts ...options.Enumerable[options.ViewOptions],
+) ([]client.ViewStatus, error) {
+	req, err := c.newViewRequest(ctx, http.MethodGet, "status", opts...)
+	if err != nil {
+		return nil, err
+	}
+
+	var status []client.ViewStatus
+	if err := c.http.requestJson(req, &status); err != nil {
+		return nil, err
+	}
+	return status, nil
+}
+
+func (c *Client) RepairViews(
+	ctx context.Context,
+	opts ...options.Enumerable[options.ViewOptions],
+) error {
+	req, err := c.newViewRequest(ctx, http.MethodPost, "repair", opts...)
+	if err != nil {
+		return err
+	}
+	_, err = c.http.request(req)
+	return err
+}
+
+func (c *Client) FlushViews(
+	ctx context.Context,
+	opts ...options.Enumerable[options.ViewOptions],
+) error {
+	req, err := c.newViewRequest(ctx, http.MethodPost, "flush", opts...)
+	if err != nil {
+		return err
+	}
+	_, err = c.http.request(req)
+	return err
+}
+
+func (c *Client) newViewRequest(
+	ctx context.Context,
+	method string,
+	action string,
+	opts ...options.Enumerable[options.ViewOptions],
+) (*http.Request, error) {
+	opt := utils.NewOptions(opts...)
+	ctx = identity.WithContext(ctx, opt.GetIdentity())
+
+	methodURL := c.http.apiURL.JoinPath("view", action)
+	params := url.Values{}
+	if opt.CollectionName.HasValue() {
+		params.Add("name", opt.CollectionName.Value())
+	}
+	if opt.VersionID.HasValue() {
+		params.Add("version_id", opt.VersionID.Value())
+	}
+	if opt.CollectionID.HasValue() {
+		params.Add("collection_id", opt.CollectionID.Value())
+	}
+	if opt.CollectionSetID.HasValue() {
+		params.Add("collection_set_id", opt.CollectionSetID.Value())
+	}
+	if opt.GetInactive.HasValue() {
+		params.Add("get_inactive", strconv.FormatBool(opt.GetInactive.Value()))
+	}
+	methodURL.RawQuery = params.Encode()
+
+	return http.NewRequestWithContext(ctx, method, methodURL.String(), nil)
+}
+
 func (c *Client) SetMigration(
 	ctx context.Context,
 	config client.LensConfig,

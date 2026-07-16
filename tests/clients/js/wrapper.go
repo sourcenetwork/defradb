@@ -410,6 +410,20 @@ func (w *Wrapper) RefreshViews(ctx context.Context, opts ...options.Enumerable[o
 	_, err := execute(ctx, w.value, "refreshViews", jsOpts(opts))
 	return err
 }
+func (w *Wrapper) ListViewStatus(
+	ctx context.Context,
+	opts ...options.Enumerable[options.ViewOptions],
+) ([]client.ViewStatus, error) {
+	return w.node.DB.ListViewStatus(ctx, opts...)
+}
+
+func (w *Wrapper) RepairViews(ctx context.Context, opts ...options.Enumerable[options.ViewOptions]) error {
+	return w.node.DB.RepairViews(ctx, opts...)
+}
+
+func (w *Wrapper) FlushViews(ctx context.Context, opts ...options.Enumerable[options.ViewOptions]) error {
+	return w.node.DB.FlushViews(ctx, opts...)
+}
 
 func (w *Wrapper) SetMigration(
 	ctx context.Context,

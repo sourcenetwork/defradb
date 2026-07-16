@@ -64,6 +64,7 @@ type ViewType string
 const (
 	CachelessViewType    ViewType = "cacheless"
 	MaterializedViewType ViewType = "materialized"
+	IncrementalViewType  ViewType = "incremental"
 )
 
 // KMSType is the type of KMS to use.
