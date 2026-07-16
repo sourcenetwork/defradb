@@ -73,13 +73,14 @@ type viewWorker struct {
 	commands chan viewWorkerCommand
 	progress chan struct{}
 
-	subscription event.Subscription
-	nextRows     uint32
-	nextBackfill uint32
-	nextGC       uint32
-	failureView  uint32
-	failureText  string
-	failureCount int
+	subscription      event.Subscription
+	nextContinuations uint32
+	nextRows          uint32
+	nextBackfill      uint32
+	nextGC            uint32
+	failureView       uint32
+	failureText       string
+	failureCount      int
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -282,6 +283,11 @@ func (w *viewWorker) step(ctx context.Context) (bool, error) {
 	} else if laneProgressed {
 		progressed = true
 	}
+	if laneProgressed, err := w.db.stepViewDrain(ctx, w, views.StepModeContinuationsOnly); err != nil {
+		stepErr = errors.Join(stepErr, err)
+	} else if laneProgressed {
+		progressed = true
+	}
 	if laneProgressed, err := w.db.stepViewDrain(ctx, w, views.StepModeRowsOnly); err != nil {
 		stepErr = errors.Join(stepErr, err)
 	} else if laneProgressed {
@@ -389,6 +395,21 @@ func (db *DB) stepViewDrain(ctx context.Context, worker *viewWorker, mode views.
 			return false, nil
 		}
 		collectionShortIDs = append(collectionShortIDs, dirtyCollections...)
+	case views.StepModeContinuationsOnly:
+		selectedView, err = selectRunnableContinuationView(
+			ctx, discoveryTxn, runnable, worker.nextContinuations,
+		)
+		if err != nil {
+			discoveryTxn.Discard()
+			return false, err
+		}
+		if selectedView == 0 {
+			discoveryTxn.Discard()
+			return false, nil
+		}
+		for collectionShortID := range catalog.Entries[selectedView].SourceDefinitions {
+			collectionShortIDs = append(collectionShortIDs, collectionShortID)
+		}
 	case views.StepModeRowsOnly:
 		selectedView, err = selectRunnableRowView(ctx, discoveryTxn, runnable, worker.nextRows)
 		if err != nil {
@@ -451,7 +472,7 @@ func (db *DB) stepViewDrain(ctx context.Context, worker *viewWorker, mode views.
 
 	allowOrphanCleanup := false
 	plans := currentRunnable
-	if mode == views.StepModeRowsOnly {
+	if mode == views.StepModeRowsOnly || mode == views.StepModeContinuationsOnly {
 		plan, ok := runnablePlanByID(currentRunnable, selectedView)
 		if !ok {
 			processingTxn.Discard()
@@ -487,7 +508,8 @@ func (db *DB) stepViewDrain(ctx context.Context, worker *viewWorker, mode views.
 		if errors.As(err, &attributed) && attributed.ViewShortID != 0 {
 			return false, &viewStepFailure{viewShortID: attributed.ViewShortID, err: attributed.Err}
 		}
-		if mode == views.StepModeRowsOnly && selectedView != 0 && errors.Is(err, views.ErrCorruptViewState) {
+		if (mode == views.StepModeRowsOnly || mode == views.StepModeContinuationsOnly) &&
+			selectedView != 0 && errors.Is(err, views.ErrCorruptViewState) {
 			return false, &viewStepFailure{viewShortID: selectedView, err: err}
 		}
 		return false, err
@@ -500,6 +522,9 @@ func (db *DB) stepViewDrain(ctx context.Context, worker *viewWorker, mode views.
 	}
 	if mode == views.StepModeRowsOnly {
 		worker.nextRows = selectedView
+	}
+	if mode == views.StepModeContinuationsOnly {
+		worker.nextContinuations = selectedView
 	}
 	return true, nil
 }
@@ -644,6 +669,77 @@ func discoverOldestDirtyGroupCollections(
 		}
 		collections = append(collections, dirty.CollectionShortID)
 	}
+}
+
+func selectRunnableContinuationView(
+	ctx context.Context,
+	txn *datastore.BasicTxn,
+	plans []views.RunnablePlan,
+	after uint32,
+) (uint32, error) {
+	candidates := make([]uint32, 0, len(plans))
+	reader := newViewStepReader(nil, txn, nil)
+	for _, plan := range plans {
+		iterator, err := reader.Scan(
+			ctx,
+			keys.NewViewWorkKindPrefix(
+				plan.ViewShortID, plan.Epoch, keys.ViewWorkContinuation,
+			).Bytes(),
+		)
+		if err != nil {
+			return 0, err
+		}
+		hasAffected := false
+		for {
+			hasNext, nextErr := iterator.Next()
+			if nextErr != nil || !hasNext {
+				closeErr := iterator.Close()
+				if nextErr != nil || closeErr != nil {
+					return 0, errors.Join(nextErr, closeErr)
+				}
+				break
+			}
+			key, decodeErr := keys.DecodeViewWorkKey(iterator.Key())
+			if decodeErr == nil && (key.ViewShortID != plan.ViewShortID || key.Epoch != plan.Epoch ||
+				key.Kind != keys.ViewWorkContinuation) {
+				decodeErr = fmt.Errorf("unexpected continuation key namespace")
+			}
+			if decodeErr != nil {
+				closeErr := iterator.Close()
+				return 0, &viewStepFailure{viewShortID: plan.ViewShortID, err: errors.Join(
+					&views.CorruptViewStateError{Detail: fmt.Sprintf(
+						"decode continuation key %x: %v", iterator.Key(), decodeErr,
+					)},
+					closeErr,
+				)}
+			}
+			continuation, decodeErr := views.DecodeContinuation(key.WorkID, iterator.Value())
+			if decodeErr != nil {
+				closeErr := iterator.Close()
+				return 0, &viewStepFailure{viewShortID: plan.ViewShortID, err: errors.Join(
+					&views.CorruptViewStateError{Detail: fmt.Sprintf(
+						"decode continuation %x: %v", iterator.Key(), decodeErr,
+					)},
+					closeErr,
+				)}
+			}
+			if continuation.Kind == views.ContinuationAffected {
+				hasAffected = true
+			}
+		}
+		if hasAffected {
+			candidates = append(candidates, plan.ViewShortID)
+		}
+	}
+	if len(candidates) == 0 {
+		return 0, nil
+	}
+	sort.Slice(candidates, func(i, j int) bool { return candidates[i] < candidates[j] })
+	index := sort.Search(len(candidates), func(index int) bool { return candidates[index] > after })
+	if index == len(candidates) {
+		index = 0
+	}
+	return candidates[index], nil
 }
 
 func selectRunnableRowView(

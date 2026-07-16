@@ -38,6 +38,90 @@ const (
 	viewWorkerViewQuery   = `UserView { display score payload }`
 )
 
+func TestSelectRunnableContinuationViewRoundRobinsAndSurvivesNewSnapshot(t *testing.T) {
+	ctx, db, worker := newViewGCTestDB(t)
+	workID, workValue := viewAffectedTestContinuation(t)
+	groupID := [16]byte{9}
+	groupValue, err := views.EncodeGroupWork(views.GroupWork{
+		Sequence: 1, CaptureGroupID: groupID, GroupSize: 1, Phase: views.GroupWorkIngest,
+	})
+	require.NoError(t, err)
+	require.NoError(t, db.commitViewMutations(ctx, []views.Mutation{
+		{Key: keys.NewViewWorkKey(2, 1, keys.ViewWorkContinuation, workID).Bytes(), Value: workValue},
+		{Key: keys.NewViewWorkKey(5, 1, keys.ViewWorkContinuation, workID).Bytes(), Value: workValue},
+		{Key: keys.NewViewWorkKey(7, 1, keys.ViewWorkContinuation, groupID[:]).Bytes(), Value: groupValue},
+	}))
+	plans := []views.RunnablePlan{{ViewShortID: 2, Epoch: 1}, {ViewShortID: 5, Epoch: 1}, {ViewShortID: 7, Epoch: 1}}
+
+	for _, test := range []struct {
+		after    uint32
+		expected uint32
+	}{{0, 2}, {2, 5}, {5, 2}} {
+		snapshot := worker.newViewReadTxn()
+		selected, err := selectRunnableContinuationView(ctx, snapshot, plans, test.after)
+		snapshot.Discard()
+		require.NoError(t, err)
+		require.Equal(t, test.expected, selected)
+	}
+
+	restartedSnapshot := worker.newViewReadTxn()
+	selected, err := selectRunnableContinuationView(ctx, restartedSnapshot, plans, 2)
+	restartedSnapshot.Discard()
+	require.NoError(t, err)
+	require.Equal(t, uint32(5), selected)
+}
+
+func TestSelectRunnableContinuationViewDiscoversPersistedWorkAfterRestart(t *testing.T) {
+	ctx := context.Background()
+	path := t.TempDir()
+	db := openStoppedViewWorkerDB(t, ctx, path)
+	workID, workValue := viewAffectedTestContinuation(t)
+	key := keys.NewViewWorkKey(4, 2, keys.ViewWorkContinuation, workID).Bytes()
+	require.NoError(t, db.commitViewMutations(ctx, []views.Mutation{{Key: key, Value: workValue}}))
+	db.Close()
+
+	db = openStoppedViewWorkerDB(t, ctx, path)
+	defer func() { db.Close() }()
+	snapshot := db.viewWorker.newViewReadTxn()
+	selected, err := selectRunnableContinuationView(
+		ctx, snapshot, []views.RunnablePlan{{ViewShortID: 4, Epoch: 2}}, 0,
+	)
+	snapshot.Discard()
+	require.NoError(t, err)
+	require.Equal(t, uint32(4), selected)
+}
+
+func TestSelectRunnableContinuationViewRejectsMalformedContinuation(t *testing.T) {
+	ctx, db, worker := newViewGCTestDB(t)
+	key := keys.NewViewWorkKey(3, 1, keys.ViewWorkContinuation, []byte("malformed")).Bytes()
+	require.NoError(t, db.commitViewMutations(ctx, []views.Mutation{{Key: key, Value: []byte{1}}}))
+	snapshot := worker.newViewReadTxn()
+	selected, err := selectRunnableContinuationView(
+		ctx, snapshot, []views.RunnablePlan{{ViewShortID: 3, Epoch: 1}}, 0,
+	)
+	snapshot.Discard()
+	require.Zero(t, selected)
+	require.ErrorIs(t, err, views.ErrCorruptViewState)
+	var failure *viewStepFailure
+	require.ErrorAs(t, err, &failure)
+	require.Equal(t, uint32(3), failure.viewShortID)
+	require.ErrorIs(t, failure.err, views.ErrCorruptViewState)
+}
+
+func viewAffectedTestContinuation(t *testing.T) ([]byte, []byte) {
+	t.Helper()
+	generation := [16]byte{1}
+	workID := make([]byte, 21)
+	workID[0] = 'b'
+	copy(workID[1:17], generation[:])
+	value, err := views.EncodeAffectedWork(views.AffectedWork{
+		OriginDocShortID: 1,
+		Tasks:            []views.AffectedTask{{RuleID: 1, Seed: []byte("seed")}},
+	})
+	require.NoError(t, err)
+	return workID, value
+}
+
 func TestViewWorkerCreateWriteFlush(t *testing.T) {
 	ctx := context.Background()
 	db := openStoppedViewWorkerDB(t, ctx, t.TempDir())

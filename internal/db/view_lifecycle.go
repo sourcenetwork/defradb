@@ -602,11 +602,14 @@ func hasViewCleanupPhaseWork(
 			}
 			return false, err
 		}
-		work, err := views.DecodeGroupWork(iterator.Value())
+		continuation, err := views.DecodeContinuation(key.WorkID, iterator.Value())
 		if err != nil {
-			return false, err
+			return false, &views.CorruptViewStateError{Detail: fmt.Sprintf(
+				"decode continuation work %x: %v", iterator.Key(), err,
+			)}
 		}
-		if work.Phase == views.GroupWorkCleanup {
+		if continuation.Kind == views.ContinuationGroup &&
+			continuation.Group.Phase == views.GroupWorkCleanup {
 			return true, nil
 		}
 	}

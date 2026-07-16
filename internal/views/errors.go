@@ -35,7 +35,6 @@ const (
 	ReasonViewLens                    ReasonCode = "view_lens"
 	ReasonViewSimilarity              ReasonCode = "view_similarity"
 	ReasonViewSourcePolicy            ReasonCode = "view_source_policy"
-	ReasonViewRelationPhase3          ReasonCode = "view_relation_phase3"
 	ReasonViewGroupByPhase3           ReasonCode = "view_group_by_phase3"
 	ReasonViewAggregatePhase3         ReasonCode = "view_aggregate_phase3"
 )

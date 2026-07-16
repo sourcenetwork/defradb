@@ -189,7 +189,6 @@ func incrementalClassifierReason(err error) (string, bool) {
 		views.ReasonViewLens,
 		views.ReasonViewSimilarity,
 		views.ReasonViewSourcePolicy,
-		views.ReasonViewRelationPhase3,
 		views.ReasonViewGroupByPhase3,
 		views.ReasonViewAggregatePhase3,
 	}

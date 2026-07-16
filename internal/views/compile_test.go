@@ -92,7 +92,7 @@ func TestCompileProjectionUnion(t *testing.T) {
 		{sourceIndex: 3, destinationIndex: 2},
 		{sourceIndex: 4, destinationIndex: 1},
 	}, role.output)
-	require.Equal(t, [][]byte{[]byte("bae-root")}, role.affected(dataflow.Entry{DocID: []byte("bae-root")}))
+	require.Equal(t, affectedRule{id: 1, source: rootSourceID, hops: []affectedHop{}}, plan.rules[1])
 
 	_, ok = plan.Circuit.Nodes[rootProjectNodeID].(dataflow.Transform)
 	require.True(t, ok)
@@ -417,6 +417,13 @@ func TestBindSourceShortIDsIsAtomic(t *testing.T) {
 	require.Error(t, err)
 	require.Empty(t, multiRole.ByCollection, "a zero later role must not publish earlier bindings")
 
+	err = multiRole.BindSourceShortIDs(map[string]uint32{
+		source.CollectionID: 37,
+		"second-collection": 37,
+	})
+	require.Error(t, err)
+	require.Empty(t, multiRole.ByCollection, "a short-ID collision must not publish any bindings")
+
 	require.NoError(t, plan.BindSourceShortIDs(map[string]uint32{
 		source.CollectionID: 37,
 		"unused":            99,
@@ -431,6 +438,260 @@ func TestBindSourceShortIDsIsAtomic(t *testing.T) {
 	err = plan.BindSourceShortIDs(nil)
 	require.Error(t, err)
 	require.Equal(t, expected, plan.ByCollection, "a missing rebind must leave all prior bindings intact")
+}
+
+func TestCompileRelationCarrierDirections(t *testing.T) {
+	for _, childCarries := range []bool{true, false} {
+		name := "parent carrier"
+		if childCarries {
+			name = "child carrier"
+		}
+		t.Run(name, func(t *testing.T) {
+			view, sources, parent, child, relationField := relationCompilerFixture(childCarries)
+			plan, err := Compile(view, sources, nil)
+			require.NoError(t, err)
+			childID := selectedRoleID(rootSourceID, 0, relationField)
+			edgeID := relationEdgeID("e:" + string(childID))
+			edge := plan.edges[edgeID]
+			require.Equal(t, rootSourceID, edge.parent)
+			require.Equal(t, childID, edge.child)
+			require.Equal(t, sources["child-output-v1"], plan.Roles[childID].outputSchema)
+			require.Equal(t, relationField == "children", edge.many)
+			require.Equal(t, dataflow.TraceID(string(edgeID)+".fk"), edge.arrangementID)
+			carrier := rootSourceID
+			carrierField := request.ToFieldID(relationField)
+			if childCarries {
+				carrier = childID
+				carrierField = request.ToFieldID("parent")
+			}
+			require.Equal(t, carrier, edge.fkRole)
+			carrierRole := plan.Roles[carrier]
+			carrierIndex := -1
+			for index, field := range carrierRole.source.Fields {
+				if field.Name == carrierField {
+					carrierIndex = index
+				}
+			}
+			require.Equal(t, carrierIndex, edge.fkIndex)
+			require.Contains(t, carrierRole.projection, carrierIndex)
+			keyNode := dataflow.NodeID(string(edgeID) + ".key")
+			arrangeNode := dataflow.NodeID(string(edgeID) + ".arrange")
+			_, ok := plan.Circuit.Nodes[keyNode].(dataflow.Transform)
+			require.True(t, ok)
+			arrange, ok := plan.Circuit.Nodes[arrangeNode].(dataflow.Arrange)
+			require.True(t, ok)
+			require.Equal(t, edge.arrangementID, arrange.Trace)
+			require.Equal(t, []string{child.CollectionID, parent.CollectionID}, plan.SourceCollectionIDs())
+		})
+	}
+}
+
+func TestCompileDeepMixedAffectedRules(t *testing.T) {
+	view, sources, _, child, _ := relationCompilerFixture(true)
+	grand := client.CollectionVersion{
+		Name: "Grand", VersionID: "grand-v1", CollectionID: "grand-collection", IsActive: true,
+		Fields: []client.CollectionFieldDescription{
+			{Name: request.DocIDFieldName, Kind: client.FieldKind_DocID},
+			{Name: "name", Kind: client.FieldKind_STRING},
+			{Name: "children", Kind: client.NewCollectionKind(child.CollectionID, true), RelationName: immutable.Some("child-grand")},
+		},
+	}
+	child.Fields = append(child.Fields,
+		client.CollectionFieldDescription{Name: request.ToFieldID("grand"), Kind: client.FieldKind_DocID, IsPrimary: true, RelationName: immutable.Some("child-grand")},
+		client.CollectionFieldDescription{Name: "grand", Kind: client.NewCollectionKind(grand.CollectionID, false), IsPrimary: true, RelationName: immutable.Some("child-grand")},
+	)
+	sources[child.VersionID] = child
+	sources[grand.VersionID] = grand
+	outputGrand := client.CollectionVersion{
+		Name: "GrandOut", VersionID: "grand-out-v1", CollectionID: "grand-output", IsActive: true,
+		Fields: []client.CollectionFieldDescription{
+			{Name: request.DocIDFieldName, Kind: client.FieldKind_DocID},
+			{Name: "name", Kind: client.FieldKind_STRING},
+		},
+	}
+	outputChild := sources["child-output-v1"]
+	outputChild.Fields = append(outputChild.Fields,
+		client.CollectionFieldDescription{Name: "grand", Kind: client.NewCollectionKind(outputGrand.CollectionID, false)},
+	)
+	sources[outputChild.VersionID] = outputChild
+	sources[outputGrand.VersionID] = outputGrand
+	query := view.Query.Value()
+	require.IsType(t, &request.Select{}, query.Query.Fields[0])
+	childSelect, ok := query.Query.Fields[0].(*request.Select)
+	require.True(t, ok)
+	childSelect.Fields = append(childSelect.Fields, &request.Select{
+		Field:       request.Field{Name: "grand"},
+		ChildSelect: request.ChildSelect{Fields: []request.Selection{&request.Field{Name: "name"}}},
+	})
+	view.Query = immutable.Some(query)
+	plan, err := Compile(view, sources, nil)
+	require.NoError(t, err)
+	childID := selectedRoleID(rootSourceID, 0, "children")
+	grandID := selectedRoleID(childID, 1, "grand")
+	var rule affectedRule
+	for _, candidate := range plan.rules {
+		if candidate.source == grandID {
+			rule = candidate
+		}
+	}
+	require.Len(t, rule.hops, 2)
+	require.Equal(t, affectedHopReverseScan, rule.hops[0].mode)
+	require.Equal(t, affectedHopDirectFK, rule.hops[1].mode)
+}
+
+func TestCompileHiddenRelationProjectionClosure(t *testing.T) {
+	view, sources, _, _, _ := relationCompilerFixture(true)
+	query := view.Query.Value()
+	query.Query.Fields = []request.Selection{&request.Field{Name: "name"}}
+	query.Query.Filter = immutable.Some(request.Filter{Conditions: map[string]any{
+		"children": map[string]any{"title": map[string]any{"_eq": "wanted"}},
+	}})
+	view.Query = immutable.Some(query)
+	view.Fields = []client.CollectionFieldDescription{
+		{Name: request.DocIDFieldName, Kind: client.FieldKind_DocID},
+		{Name: "name", Kind: client.FieldKind_STRING},
+	}
+	plan, err := Compile(view, sources, nil)
+	require.NoError(t, err)
+	childID := hiddenRoleID(rootSourceID, "children")
+	edge := plan.edges[relationEdgeID("e:"+string(childID))]
+	require.True(t, edge.hidden)
+	require.Empty(t, edge.destinationIndexes)
+	child := plan.Roles[childID]
+	require.Contains(t, child.projection, edge.fkIndex)
+	_, ok := child.source.GetFieldByName("title")
+	require.True(t, ok)
+	require.Contains(t, child.projection, 2)
+	require.Greater(t, plan.Roles[rootSourceID].evalWidth, len(plan.Roles[rootSourceID].source.Fields))
+}
+
+func TestCompileRepeatedSelfRolesAndDeterminism(t *testing.T) {
+	employee := client.CollectionVersion{
+		Name: "Employee", VersionID: "employee-v1", CollectionID: "employee", IsActive: true,
+		Fields: []client.CollectionFieldDescription{
+			{Name: request.DocIDFieldName, Kind: client.FieldKind_DocID},
+			{Name: request.ToFieldID("manager"), Kind: client.FieldKind_DocID, IsPrimary: true, RelationName: immutable.Some("org")},
+			{Name: "manager", Kind: client.NewSelfKind("", false), IsPrimary: true, RelationName: immutable.Some("org")},
+			{Name: "reports", Kind: client.NewSelfKind("", true), RelationName: immutable.Some("org")},
+			{Name: "name", Kind: client.FieldKind_STRING},
+		},
+	}
+	query := request.Select{
+		Field: request.Field{Name: employee.Name},
+		ChildSelect: request.ChildSelect{Fields: []request.Selection{
+			&request.Select{Field: request.Field{Name: "manager", Alias: immutable.Some("boss")}, ChildSelect: request.ChildSelect{Fields: []request.Selection{&request.Field{Name: "name"}}}},
+			&request.Select{Field: request.Field{Name: "manager", Alias: immutable.Some("mentor")}, ChildSelect: request.ChildSelect{Fields: []request.Selection{&request.Field{Name: "name"}}}},
+			&request.Select{Field: request.Field{Name: "reports"}, ChildSelect: request.ChildSelect{Fields: []request.Selection{&request.Field{Name: "name"}}}},
+		}},
+	}
+	view := compilerView(query)
+	view.Fields = []client.CollectionFieldDescription{
+		{Name: request.DocIDFieldName, Kind: client.FieldKind_DocID},
+		{Name: "boss", Kind: client.NewSelfKind("", false)},
+		{Name: "mentor", Kind: client.NewSelfKind("", false)},
+		{Name: "reports", Kind: client.NewSelfKind("", true)},
+	}
+	first, err := Compile(view, map[string]client.CollectionVersion{"Employee": employee}, nil)
+	require.NoError(t, err)
+	require.Len(t, first.Roles, 4)
+	require.Len(t, first.edges, 3)
+	for _, roleID := range []dataflow.SourceID{
+		rootSourceID,
+		"root/s0:7:manager",
+		"root/s1:7:manager",
+		"root/s2:7:reports",
+	} {
+		require.Contains(t, first.Roles, roleID)
+	}
+	for _, roleID := range []dataflow.SourceID{
+		"root/s0:7:manager",
+		"root/s1:7:manager",
+		"root/s2:7:reports",
+	} {
+		require.Equal(t, view, first.Roles[roleID].outputSchema)
+	}
+	require.NoError(t, first.BindSourceShortIDs(map[string]uint32{employee.CollectionID: 9}))
+	require.Len(t, first.ByCollection[9], 4)
+	require.Equal(t, []string{employee.CollectionID}, first.SourceCollectionIDs())
+	closure := first.SourceCollectionIDs()
+	closure[0] = "mutated"
+	require.Equal(t, []string{employee.CollectionID}, first.SourceCollectionIDs())
+	second, err := Compile(view, map[string]client.CollectionVersion{"unrelated-key": employee}, nil)
+	require.NoError(t, err)
+	require.Equal(t, first.Fingerprint, second.Fingerprint)
+	require.Equal(t, first.Circuit.Order, second.Circuit.Order)
+
+	unrelated := compilerSource()
+	unrelated.CollectionID, unrelated.VersionID, unrelated.Name = "unused", "unused-v1", "Unused"
+	withUnrelated, err := Compile(view, map[string]client.CollectionVersion{
+		"Employee": employee,
+		"Unused":   unrelated,
+	}, nil)
+	require.NoError(t, err)
+	require.Equal(t, first.Fingerprint, withUnrelated.Fingerprint)
+}
+
+func relationCompilerFixture(childCarries bool) (
+	client.CollectionVersion,
+	map[string]client.CollectionVersion,
+	client.CollectionVersion,
+	client.CollectionVersion,
+	string,
+) {
+	parent := client.CollectionVersion{
+		Name: "Parent", VersionID: "parent-v1", CollectionID: "parent-collection", IsActive: true,
+		Fields: []client.CollectionFieldDescription{
+			{Name: request.DocIDFieldName, Kind: client.FieldKind_DocID},
+			{Name: "name", Kind: client.FieldKind_STRING},
+		},
+	}
+	child := client.CollectionVersion{
+		Name: "Child", VersionID: "child-v1", CollectionID: "child-collection", IsActive: true,
+		Fields: []client.CollectionFieldDescription{
+			{Name: request.DocIDFieldName, Kind: client.FieldKind_DocID},
+			{Name: "parent", Kind: client.NewCollectionKind(parent.CollectionID, false), RelationName: immutable.Some("parent-child")},
+			{Name: "title", Kind: client.FieldKind_STRING},
+		},
+	}
+	relationField := "featured"
+	if childCarries {
+		relationField = "children"
+		parent.Fields = append(parent.Fields,
+			client.CollectionFieldDescription{Name: relationField, Kind: client.NewCollectionKind(child.CollectionID, true), RelationName: immutable.Some("parent-child")},
+		)
+		child.Fields[1].IsPrimary = true
+		child.Fields = append(child.Fields,
+			client.CollectionFieldDescription{Name: request.ToFieldID("parent"), Kind: client.FieldKind_DocID, IsPrimary: true, RelationName: immutable.Some("parent-child")},
+		)
+	} else {
+		parent.Fields = append(parent.Fields,
+			client.CollectionFieldDescription{Name: request.ToFieldID(relationField), Kind: client.FieldKind_DocID, IsPrimary: true, RelationName: immutable.Some("parent-child")},
+			client.CollectionFieldDescription{Name: relationField, Kind: client.NewCollectionKind(child.CollectionID, false), IsPrimary: true, RelationName: immutable.Some("parent-child")},
+		)
+	}
+	outputChild := client.CollectionVersion{
+		Name: "ChildOutput", VersionID: "child-output-v1", CollectionID: "child-output", IsActive: true,
+		Fields: []client.CollectionFieldDescription{
+			{Name: request.DocIDFieldName, Kind: client.FieldKind_DocID},
+			{Name: "title", Kind: client.FieldKind_STRING},
+		},
+	}
+	query := request.Select{
+		Field: request.Field{Name: parent.Name},
+		ChildSelect: request.ChildSelect{Fields: []request.Selection{
+			&request.Select{Field: request.Field{Name: relationField}, ChildSelect: request.ChildSelect{Fields: []request.Selection{&request.Field{Name: "title"}}}},
+		}},
+	}
+	view := compilerView(query)
+	view.Fields = []client.CollectionFieldDescription{
+		{Name: request.DocIDFieldName, Kind: client.FieldKind_DocID},
+		{Name: relationField, Kind: client.NewCollectionKind(outputChild.CollectionID, relationField == "children")},
+	}
+	return view, map[string]client.CollectionVersion{
+		parent.Name:           parent,
+		child.VersionID:       child,
+		outputChild.VersionID: outputChild,
+	}, parent, child, relationField
 }
 
 const sha256HexLength = 64

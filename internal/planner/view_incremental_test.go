@@ -23,6 +23,8 @@ import (
 	"github.com/sourcenetwork/defradb/internal/connor"
 	"github.com/sourcenetwork/defradb/internal/core"
 	"github.com/sourcenetwork/defradb/internal/datastore"
+	"github.com/sourcenetwork/defradb/internal/db/description"
+	"github.com/sourcenetwork/defradb/internal/db/id"
 	"github.com/sourcenetwork/defradb/internal/db/lock"
 	"github.com/sourcenetwork/defradb/internal/keys"
 	"github.com/sourcenetwork/defradb/internal/planner/mapper"
@@ -66,15 +68,20 @@ func (c incrementalPlannerCollection) Version() client.CollectionVersion {
 func incrementalPlannerHarness(t *testing.T, store client.TxnStore) (*Planner, datastore.Txn) {
 	t.Helper()
 	ctx := context.Background()
-	txn := datastore.NewTxnFrom(memory.NewDatastore(ctx), lock.NewLockSet(), 1, false, immutable.None[int]())
+	ctx = id.InitCollectionShortIDCache(ctx)
+	ctx = id.InitFieldShortIDCache(ctx)
+	rootstore := memory.NewDatastore(ctx)
+	lockSet := lock.NewLockSet()
+	txn := datastore.NewTxnFrom(rootstore, lockSet, 1, false, immutable.None[int]())
 	t.Cleanup(txn.Discard)
 	ctx = datastore.CtxSetTxn(ctx, txn)
+	repository := description.NewColCache(lockSet, datastore.NewUnsafeDatastore(rootstore))
 	require.NoError(t, txn.Systemstore().Set(
 		ctx,
 		keys.NewCollectionID(incrementalPlannerCollectionID).Bytes(),
 		[]byte("7"),
 	))
-	return &Planner{ctx: ctx, db: store}, txn
+	return &Planner{ctx: ctx, db: store, collectionRepository: repository}, txn
 }
 
 func incrementalPlannerDefinition() client.CollectionVersion {
@@ -243,6 +250,166 @@ func TestIncrementalViewFetcherBuffersOrdersAndLeavesCallerOperationsAboveRows(t
 
 	require.NoError(t, fetcher.Close())
 	require.NoError(t, fetcher.Close())
+}
+
+func TestIncrementalViewFetcherMapsNestedRepeatedAndSelfReferentialRows(t *testing.T) {
+	provider := &incrementalPlannerProvider{epoch: incrementalPlannerEpoch, serve: true}
+	planner, txn := incrementalPlannerHarness(t, provider)
+
+	grand := client.CollectionVersion{
+		Name:         "GrandOutput",
+		CollectionID: "grand-output-id",
+		VersionID:    "grand-output-version",
+		IsActive:     true,
+		Fields: []client.CollectionFieldDescription{
+			{Name: request.DocIDFieldName, Kind: client.FieldKind_DocID},
+			{Name: "label", Kind: client.FieldKind_NILLABLE_STRING},
+			{Name: "code", Kind: client.FieldKind_NILLABLE_STRING},
+		},
+	}
+	child := client.CollectionVersion{
+		Name:         "ChildOutput",
+		CollectionID: "child-output-id",
+		VersionID:    "child-output-version",
+		IsActive:     true,
+		Fields: []client.CollectionFieldDescription{
+			{Name: request.DocIDFieldName, Kind: client.FieldKind_DocID},
+			{Name: "name", Kind: client.FieldKind_NILLABLE_STRING},
+			{Name: "grand", Kind: client.NewCollectionKind(grand.CollectionID, false)},
+			{Name: "rank", Kind: client.FieldKind_NILLABLE_INT},
+		},
+	}
+	root := client.CollectionVersion{
+		CollectionID:   incrementalPlannerCollectionID,
+		VersionID:      "nested-view-version",
+		IsMaterialized: true,
+		IsIncremental:  true,
+		Fields: []client.CollectionFieldDescription{
+			{Name: request.DocIDFieldName, Kind: client.FieldKind_DocID},
+			{Name: "title", Kind: client.FieldKind_NILLABLE_STRING},
+			{Name: "primary", Kind: client.NewCollectionKind(child.CollectionID, false)},
+			{Name: "secondary", Kind: client.NewCollectionKind(child.CollectionID, true)},
+			{Name: "self", Kind: client.NewSelfKind("", false)},
+		},
+	}
+	require.NoError(t, description.SaveCollection(planner.ctx, planner.collectionRepository, grand))
+	require.NoError(t, description.SaveCollection(planner.ctx, planner.collectionRepository, child))
+
+	grandMapping := core.NewDocumentMapping()
+	grandMapping.Add(0, request.DocIDFieldName)
+	grandMapping.Add(1, "label")
+	grandMapping.Add(2, "code")
+	grandMapping.RenderKeys = []core.RenderKey{{Key: "caption", Index: 1}, {Key: "tag", Index: 2}}
+	childMapping := core.NewDocumentMapping()
+	childMapping.Add(0, request.DocIDFieldName)
+	childMapping.Add(1, "name")
+	childMapping.Add(2, "grand")
+	childMapping.Add(3, "rank")
+	childMapping.SetChildAt(2, grandMapping)
+	childMapping.RenderKeys = []core.RenderKey{
+		{Key: "display", Index: 1},
+		{Key: "detail", Index: 2},
+		{Key: "position", Index: 3},
+	}
+	selfMapping := core.NewDocumentMapping()
+	selfMapping.Add(0, request.DocIDFieldName)
+	selfMapping.Add(1, "title")
+	selfMapping.RenderKeys = []core.RenderKey{{Key: "copyTitle", Index: 1}}
+	requestMapping := core.NewDocumentMapping()
+	for index, field := range root.Fields {
+		requestMapping.Add(index, field.Name)
+	}
+	requestMapping.SetChildAt(2, childMapping)
+	requestMapping.SetChildAt(3, childMapping)
+	requestMapping.SetChildAt(4, selfMapping)
+	requestMapping.RenderKeys = []core.RenderKey{
+		{Key: "headline", Index: 1},
+		{Key: "one", Index: 2},
+		{Key: "many", Index: 3},
+		{Key: "recursive", Index: 4},
+	}
+
+	planned, err := planner.View(
+		&mapper.Select{DocumentMapping: requestMapping},
+		incrementalPlannerCollection{version: root},
+	)
+	require.NoError(t, err)
+	view, ok := planned.(*viewNode)
+	require.True(t, ok, "expected planned node to be *viewNode, got %T", planned)
+	source := view.Source()
+	fetcher, ok := source.(*incrementalViewFetcher)
+	require.True(t, ok, "expected view source to be *incrementalViewFetcher, got %T", source)
+	sourceMapping := fetcher.DocumentMap()
+	require.Equal(t, len(root.Fields), sourceMapping.GetNextIndex())
+	require.Same(t, sourceMapping.ChildMappings[2], sourceMapping.ChildMappings[3])
+	require.Same(t, sourceMapping, sourceMapping.ChildMappings[4])
+	require.Equal(t, len(child.Fields), sourceMapping.ChildMappings[2].GetNextIndex())
+	require.Equal(t, len(grand.Fields), sourceMapping.ChildMappings[2].ChildMappings[2].GetNextIndex())
+
+	grandDoc := core.Doc{
+		Fields:              core.DocFields{"grand-1", "deep", "G"},
+		CollectionVersionID: grand.VersionID,
+	}
+	firstChild := core.Doc{
+		Fields:              core.DocFields{"child-1", "first", grandDoc, int64(1)},
+		CollectionVersionID: child.VersionID,
+	}
+	secondChild := core.Doc{
+		Fields:              core.DocFields{"child-2", "second", grandDoc, int64(2)},
+		CollectionVersionID: child.VersionID,
+	}
+	selfDoc := core.Doc{
+		Fields:              core.DocFields{"self-1", "copy", nil, nil, nil},
+		CollectionVersionID: root.VersionID,
+	}
+	row := core.Doc{
+		Fields:              core.DocFields{nil, "root", firstChild, []core.Doc{secondChild}, selfDoc},
+		CollectionVersionID: root.VersionID,
+	}
+	value, err := views.EncodeRowOutcome(views.RowOutcome{DocShortID: 1, Row: &row})
+	require.NoError(t, err)
+	require.NoError(t, txn.Systemstore().Set(
+		planner.ctx,
+		keys.NewViewRowKey(incrementalPlannerViewShortID, incrementalPlannerEpoch, []byte("root-id")).Bytes(),
+		value,
+	))
+	require.NoError(t, view.Init())
+	next, err := view.Next()
+	require.NoError(t, err)
+	require.True(t, next)
+	require.Equal(t, map[string]any{
+		"headline": "root",
+		"one": map[string]any{
+			"display":  "first",
+			"detail":   map[string]any{"caption": "deep", "tag": "G"},
+			"position": int64(1),
+		},
+		"many": []map[string]any{{
+			"display":  "second",
+			"detail":   map[string]any{"caption": "deep", "tag": "G"},
+			"position": int64(2),
+		}},
+		"recursive": map[string]any{"copyTitle": "copy"},
+	}, requestMapping.ToMap(view.Value()))
+	next, err = view.Next()
+	require.NoError(t, err)
+	require.False(t, next)
+}
+
+func TestIncrementalViewFetcherRejectsMissingRelatedDefinition(t *testing.T) {
+	provider := &incrementalPlannerProvider{epoch: incrementalPlannerEpoch, serve: true}
+	planner, _ := incrementalPlannerHarness(t, provider)
+	definition := incrementalPlannerDefinition()
+	definition.Fields = append(definition.Fields, client.CollectionFieldDescription{
+		Name: "lost",
+		Kind: client.NewCollectionKind("missing-output-id", false),
+	})
+
+	fetcher, serve, err := planner.newIncrementalViewFetcher(definition)
+	require.ErrorContains(t, err, `incremental view field "lost"`)
+	require.ErrorContains(t, err, "missing-output-id")
+	require.False(t, serve)
+	require.Nil(t, fetcher)
 }
 
 func TestIncrementalViewFetcherRejectsInvalidStoredRows(t *testing.T) {

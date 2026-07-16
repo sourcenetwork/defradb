@@ -20,6 +20,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/sourcenetwork/defradb/client"
+	"github.com/sourcenetwork/defradb/internal/dataflow"
 	"github.com/sourcenetwork/defradb/internal/datastore"
 	"github.com/sourcenetwork/defradb/internal/keys"
 	"github.com/sourcenetwork/defradb/internal/views"
@@ -35,6 +36,40 @@ func TestOrderedViewBackfillIDsWrapAfterCursor(t *testing.T) {
 	require.Equal(t, []uint32{30, 10, 20}, orderedViewBackfillIDs(entries, 20))
 	require.Equal(t, []uint32{10, 20, 30}, orderedViewBackfillIDs(entries, 30))
 	require.Equal(t, []uint32{30, 10, 20}, orderedViewBackfillIDs(entries, 25))
+}
+
+func TestBackfillSourceSelectsSmallestIncompletePhysicalSource(t *testing.T) {
+	plan := &views.Plan{ByCollection: map[uint32][]dataflow.SourceID{
+		9: nil,
+		3: nil,
+		7: nil,
+	}}
+	state := views.ViewState{ScanCursors: map[string][]byte{
+		"3": {},
+		"7": viewBackfillCursor(4),
+		"9": nil,
+	}}
+
+	source, cursor, err := backfillSource(plan, state)
+	require.NoError(t, err)
+	require.Equal(t, uint32(7), source)
+	require.Equal(t, viewBackfillCursor(4), cursor)
+
+	state.ScanCursors["7"] = []byte{}
+	source, cursor, err = backfillSource(plan, state)
+	require.NoError(t, err)
+	require.Equal(t, uint32(9), source)
+	require.Nil(t, cursor)
+
+	state.ScanCursors["9"] = []byte{}
+	source, cursor, err = backfillSource(plan, state)
+	require.NoError(t, err)
+	require.Zero(t, source)
+	require.Nil(t, cursor)
+
+	delete(state.ScanCursors, "7")
+	_, _, err = backfillSource(plan, state)
+	require.ErrorContains(t, err, "source 7 has no cursor")
 }
 
 func TestCollectViewBackfillCandidatesOrderedDedupeAndBudget(t *testing.T) {
@@ -55,6 +90,9 @@ func TestCollectViewBackfillCandidatesOrderedDedupeAndBudget(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, atEOF)
 	require.Equal(t, []uint64{1, 2}, viewBackfillCandidateIDs(candidates))
+	for _, candidate := range candidates {
+		require.NotEqual(t, [16]byte{}, candidate.ContinuationGeneration)
+	}
 
 	snapshot = newViewStepSnapshot(db)
 	candidates, atEOF, err = collectViewBackfillCandidates(ctx, snapshot, sourceShortID, viewBackfillCursor(2), 2)
@@ -62,6 +100,9 @@ func TestCollectViewBackfillCandidatesOrderedDedupeAndBudget(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, atEOF)
 	require.Equal(t, []uint64{3}, viewBackfillCandidateIDs(candidates))
+	for _, candidate := range candidates {
+		require.NotEqual(t, [16]byte{}, candidate.ContinuationGeneration)
+	}
 }
 
 func TestCollectViewBackfillCandidatesNilWatermarkAndEOF(t *testing.T) {

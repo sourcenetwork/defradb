@@ -35,7 +35,7 @@ type classifier struct {
 	findings       []finding
 }
 
-// Classify returns nil when source is supported by the Phase 3 incremental-view surface.
+// Classify returns nil when source is supported by incremental views.
 func Classify(
 	source client.QuerySource,
 	root client.CollectionVersion,
@@ -123,8 +123,6 @@ func (c *classifier) walkSelect(
 
 			if grouped {
 				c.add(ReasonViewGroupedRelation, childPath)
-			} else {
-				c.add(ReasonViewRelationPhase3, childPath)
 			}
 			related, found, err := c.related(collection, field.Kind)
 			if err != nil {
@@ -266,8 +264,6 @@ func (c *classifier) walkFilter(
 				}
 				if aggregate {
 					c.add(ReasonViewAggregateRelationFilter, childPath)
-				} else {
-					c.add(ReasonViewRelationPhase3, childPath)
 				}
 				related, relatedFound, err := c.related(collection, field.Kind)
 				if err != nil {
@@ -419,13 +415,11 @@ func reasonPriority(code ReasonCode) int {
 		return 14
 	case ReasonViewSourcePolicy:
 		return 15
-	case ReasonViewRelationPhase3:
-		return 16
 	case ReasonViewGroupByPhase3:
-		return 17
+		return 16
 	case ReasonViewAggregatePhase3:
-		return 18
+		return 17
 	default:
-		return 19
+		return 18
 	}
 }

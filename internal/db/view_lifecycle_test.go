@@ -189,6 +189,11 @@ func TestViewInvalidationWaitsForCleanupPhaseWork(t *testing.T) {
 	})
 	require.NoError(t, err)
 	putLifecycleRaw(t, db, cleanupKey, cleanupValue)
+	affectedID, affectedValue := viewAffectedTestContinuation(t)
+	affectedKey := keys.NewViewWorkKey(
+		viewShortID, 2, keys.ViewWorkContinuation, affectedID,
+	).Bytes()
+	putLifecycleRaw(t, db, affectedKey, affectedValue)
 	putLifecycleMarker(t, db, viewShortID, [16]byte{1}, views.InvalidationReasonRepair,
 		views.InvalidationPhaseReady, nil)
 
@@ -208,6 +213,35 @@ func TestViewInvalidationWaitsForCleanupPhaseWork(t *testing.T) {
 	require.Equal(t, uint64(2), state.AbandonedThrough)
 	require.Equal(t, uint64(5), state.StepCount)
 	requireNoLifecycleMarkers(t, db)
+	storedAffected, err := db.Multistore().Systemstore().Get(ctx, affectedKey)
+	require.NoError(t, err)
+	require.Equal(t, affectedValue, storedAffected)
+}
+
+func TestViewInvalidationRejectsMalformedContinuationWithoutMutation(t *testing.T) {
+	ctx := context.Background()
+	db := newLifecycleTestDB(t)
+	const viewShortID = uint32(52)
+	entry := lifecycleTestEntry(viewShortID, "current", 6)
+	publishLifecycleCatalog(t, db, entry)
+	state := views.ViewState{
+		Version: views.ViewStateVersion, Lifecycle: views.ViewLifecycleRebuilding,
+		Fingerprint: entry.Fingerprint, BuildEpoch: 2, AbandonedThrough: 1,
+		ScanCursors: map[string][]byte{"6": nil}, StepCount: 4,
+	}
+	putLifecycleState(t, db, viewShortID, state)
+	malformedKey := keys.NewViewWorkKey(
+		viewShortID, 2, keys.ViewWorkContinuation, []byte("malformed"),
+	).Bytes()
+	putLifecycleRaw(t, db, malformedKey, []byte{1})
+	putLifecycleMarker(t, db, viewShortID, [16]byte{1}, views.InvalidationReasonRepair,
+		views.InvalidationPhaseReady, nil)
+
+	worked, err := db.stepViewControl(ctx)
+	require.ErrorIs(t, err, views.ErrCorruptViewState)
+	require.False(t, worked)
+	require.Equal(t, state, requireLifecycleState(t, db, viewShortID))
+	requireSingleLifecycleMarker(t, db)
 }
 
 func TestTruncateInvalidationCursorIsStrictAndSchedulingIsBounded(t *testing.T) {
@@ -318,8 +352,11 @@ func TestViewActivationRequiresEveryQuiescenceCondition(t *testing.T) {
 		name string
 		put  func(*testing.T, *DB)
 	}{
-		{name: "current work", put: func(t *testing.T, db *DB) {
-			putLifecycleRaw(t, db, keys.NewViewWorkKey(viewShortID, 2, keys.ViewWorkRow, []byte("row")).Bytes(), []byte("work"))
+		{name: "current affected work", put: func(t *testing.T, db *DB) {
+			workID, value := viewAffectedTestContinuation(t)
+			putLifecycleRaw(t, db, keys.NewViewWorkKey(
+				viewShortID, 2, keys.ViewWorkContinuation, workID,
+			).Bytes(), value)
 		}},
 		{name: "dirty source", put: func(t *testing.T, db *DB) {
 			value, err := views.EncodeDirtyEntry(views.DirtyEntry{

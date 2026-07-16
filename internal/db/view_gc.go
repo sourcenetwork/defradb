@@ -406,14 +406,15 @@ func collectViewGCFamily(
 				break
 			}
 			if workKey.Kind == keys.ViewWorkContinuation {
-				work, decodeErr := views.DecodeGroupWork(iterator.Value())
+				continuation, decodeErr := views.DecodeContinuation(workKey.WorkID, iterator.Value())
 				if decodeErr != nil {
 					err = &views.CorruptViewStateError{Detail: fmt.Sprintf(
-						"decode cleanup work %x: %v", key, decodeErr,
+						"decode continuation work %x: %v", key, decodeErr,
 					)}
 					break
 				}
-				if work.Phase == views.GroupWorkCleanup {
+				if continuation.Kind == views.ContinuationGroup &&
+					continuation.Group.Phase == views.GroupWorkCleanup {
 					collector.preservedCleanup = true
 					continue
 				}

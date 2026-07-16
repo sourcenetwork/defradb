@@ -45,6 +45,10 @@ type StepReader interface {
 	) (doc core.Doc, found bool, err error)
 }
 
+type stepRangeReader interface {
+	ScanRange(ctx context.Context, start, end []byte) (StepIterator, error)
+}
+
 // RunnablePlan binds a compiled plan to its persistent view namespace. State
 // optionally enables lifecycle accounting; Epoch remains available to callers
 // that do not yet have a lifecycle record.
@@ -66,10 +70,12 @@ type StepBudget struct {
 type StepMode uint8
 
 const (
-	// StepModeAll preserves the default dirty-then-row drain behavior.
+	// StepModeAll preserves the default dirty-then-continuation-then-row drain behavior.
 	StepModeAll StepMode = iota
 	// StepModeTransitionsOnly processes dirty transitions and their cleanup only.
 	StepModeTransitionsOnly
+	// StepModeContinuationsOnly processes affected-row continuations only.
+	StepModeContinuationsOnly
 	// StepModeRowsOnly processes queued rows for the supplied plans only.
 	StepModeRowsOnly
 )
@@ -195,7 +201,7 @@ func DrainStep(ctx context.Context, request StepRequest) (StepResult, error) {
 	}
 
 	assemblyEligible := request.Mode == StepModeRowsOnly
-	if request.Mode != StepModeRowsOnly {
+	if request.Mode == StepModeAll || request.Mode == StepModeTransitionsOnly {
 		group, err := discoverDirtyGroup(ctx, overlay)
 		if err != nil {
 			return StepResult{}, err
@@ -215,7 +221,12 @@ func DrainStep(ctx context.Context, request StepRequest) (StepResult, error) {
 			}
 		}
 	}
-	if request.Mode != StepModeTransitionsOnly && assemblyEligible {
+	if request.Mode == StepModeAll || request.Mode == StepModeContinuationsOnly {
+		if err := processAffectedWork(ctx, &runner, plans); err != nil {
+			return StepResult{}, err
+		}
+	}
+	if (request.Mode == StepModeAll && assemblyEligible) || request.Mode == StepModeRowsOnly {
 		if err := processRowWork(ctx, &runner, plans); err != nil {
 			return StepResult{}, err
 		}
@@ -465,10 +476,33 @@ func (o *stagedOverlay) scanPrefix(
 	prefix []byte,
 	deadline time.Time,
 	visit func(rawPair) (bool, error),
-) (scanErr error) {
-	iterator, err := o.reader.Scan(ctx, bytes.Clone(prefix))
+) error {
+	_, err := o.scanPrefixAfter(ctx, prefix, nil, deadline, visit)
+	return err
+}
+
+// scanPrefixAfter is scanPrefix with an exclusive full-key cursor. The bool is
+// true only when the prefix was exhausted; deadline and visitor stops are false.
+func (o *stagedOverlay) scanPrefixAfter(
+	ctx context.Context,
+	prefix []byte,
+	after []byte,
+	deadline time.Time,
+	visit func(rawPair) (bool, error),
+) (exhausted bool, scanErr error) {
+	var iterator StepIterator
+	var err error
+	if len(after) != 0 {
+		if ranged, ok := o.reader.(stepRangeReader); ok {
+			iterator, err = ranged.ScanRange(ctx, bytes.Clone(after), prefixEnd(prefix))
+		} else {
+			iterator, err = o.reader.Scan(ctx, bytes.Clone(prefix))
+		}
+	} else {
+		iterator, err = o.reader.Scan(ctx, bytes.Clone(prefix))
+	}
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer func() {
 		scanErr = errors.Join(scanErr, iterator.Close())
@@ -477,13 +511,14 @@ func (o *stagedOverlay) scanPrefix(
 	staged := make([]rawPair, 0)
 	deleted := make(map[string]struct{})
 	for name, value := range o.staged {
-		if !bytes.HasPrefix([]byte(name), prefix) {
+		key := []byte(name)
+		if !bytes.HasPrefix(key, prefix) || (len(after) != 0 && bytes.Compare(key, after) <= 0) {
 			continue
 		}
 		if value.delete {
 			deleted[name] = struct{}{}
 		} else {
-			staged = append(staged, rawPair{key: []byte(name), value: bytes.Clone(value.value)})
+			staged = append(staged, rawPair{key: key, value: bytes.Clone(value.value)})
 		}
 	}
 	sort.Slice(staged, func(i, j int) bool { return bytes.Compare(staged[i].key, staged[j].key) < 0 })
@@ -498,18 +533,27 @@ func (o *stagedOverlay) scanPrefix(
 			hasPending = false
 			return pending, true, nil
 		}
-		if err := ctx.Err(); err != nil {
-			return rawPair{}, false, err
+		for {
+			if err := ctx.Err(); err != nil {
+				return rawPair{}, false, err
+			}
+			if deadlineReached(deadline) {
+				deadlineStopped = true
+				return rawPair{}, false, nil
+			}
+			hasNext, err := iterator.Next()
+			if err != nil || !hasNext {
+				return rawPair{}, hasNext, err
+			}
+			key := bytes.Clone(iterator.Key())
+			if !bytes.HasPrefix(key, prefix) {
+				return rawPair{}, false, fmt.Errorf("snapshot scan returned key outside prefix")
+			}
+			if len(after) != 0 && bytes.Compare(key, after) <= 0 {
+				continue
+			}
+			return rawPair{key: key, value: bytes.Clone(iterator.Value())}, true, nil
 		}
-		hasNext, err := iterator.Next()
-		if err != nil || !hasNext {
-			return rawPair{}, hasNext, err
-		}
-		key := bytes.Clone(iterator.Key())
-		if !bytes.HasPrefix(key, prefix) {
-			return rawPair{}, false, fmt.Errorf("snapshot scan returned key outside prefix")
-		}
-		return rawPair{key: key, value: bytes.Clone(iterator.Value())}, true, nil
 	}
 	readSnapshot := func() error {
 		if err := ctx.Err(); err != nil {
@@ -555,10 +599,10 @@ func (o *stagedOverlay) scanPrefix(
 		return nil
 	}
 	if err := readSnapshot(); err != nil {
-		return err
+		return false, err
 	}
 	if deadlineStopped {
-		return nil
+		return false, nil
 	}
 
 	stagedIndex := 0
@@ -582,16 +626,27 @@ func (o *stagedOverlay) scanPrefix(
 		if pair.key != nil {
 			keepGoing, err := visit(pair)
 			if err != nil || !keepGoing {
-				return err
+				return false, err
 			}
 		}
 		if advanceSnapshot {
 			if err := readSnapshot(); err != nil {
-				return err
+				return false, err
 			}
 		}
 		if deadlineStopped {
-			return nil
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+func prefixEnd(prefix []byte) []byte {
+	end := bytes.Clone(prefix)
+	for index := len(end) - 1; index >= 0; index-- {
+		if end[index] != 0xff {
+			end[index]++
+			return end[:index+1]
 		}
 	}
 	return nil
@@ -1003,6 +1058,10 @@ func processDirtyGroup(
 			dirty := group.entries[ordinal]
 			nextWork := works[index]
 			nextWork.NextOrdinal++
+			affectedWorkID, err := dirtyAffectedWorkID(group.id, ordinal)
+			if err != nil {
+				return false, err
+			}
 			identity := unitIdentity{
 				kind:        "transition",
 				viewShortID: runnable.ViewShortID,
@@ -1011,7 +1070,7 @@ func processDirtyGroup(
 				docShortID:  dirty.DocShortID,
 			}
 			applied, err := runner.run(identity, func(child *stagedOverlay) error {
-				if err := ingestTransition(ctx, child, runnable, dirty); err != nil {
+				if err := ingestTransition(ctx, child, runnable, dirty, affectedWorkID); err != nil {
 					return err
 				}
 				encoded, err := EncodeGroupWork(nextWork)
@@ -1377,6 +1436,7 @@ func ingestTransition(
 	overlay *stagedOverlay,
 	runnable RunnablePlan,
 	dirty DirtyEntry,
+	affectedWorkID []byte,
 ) error {
 	roleIDs := append([]dataflow.SourceID(nil), runnable.Plan.ByCollection[dirty.CollectionShortID]...)
 	if len(roleIDs) == 0 {
@@ -1394,9 +1454,14 @@ func ingestTransition(
 
 	state := traceStore{ctx: ctx, viewShortID: runnable.ViewShortID, epoch: runnable.Epoch, overlay: overlay}
 	inputs := make(map[dataflow.SourceID]dataflow.Delta)
-	affected := make(map[string][]byte)
+	direct := make(map[string][]byte)
+	tasks := make(map[affectedTaskKey]AffectedTask)
 	for _, roleID := range roleIDs {
 		role := runnable.Plan.Roles[roleID]
+		rule, ok := affectedRuleForSource(runnable.Plan, roleID)
+		if !ok {
+			return corruptf("plan has no affected rule for source role %q", roleID)
+		}
 		old, oldFound, err := state.Get(role.baseID, dirty.DocID, dirty.DocShortID)
 		if err != nil {
 			return err
@@ -1426,23 +1491,25 @@ func ingestTransition(
 
 		delta := inputs[role.input]
 		if oldFound {
+			if err := collectAffected(rule, old, direct, tasks); err != nil {
+				return err
+			}
 			old.Sign = dataflow.Remove
 			delta.Entries = append(delta.Entries, old)
-			for _, rowKey := range role.affected(old) {
-				affected[string(rowKey)] = bytes.Clone(rowKey)
-			}
 		}
 		if currentFound {
-			added := dataflow.Entry{
+			projectedEntry := dataflow.Entry{
 				DocID:      bytes.Clone(currentDocID),
 				DocShortID: dirty.DocShortID,
-				Row:        current,
+				Row:        projected,
 				Sign:       dataflow.Add,
 			}
-			delta.Entries = append(delta.Entries, added)
-			for _, rowKey := range role.affected(added) {
-				affected[string(rowKey)] = bytes.Clone(rowKey)
+			if err := collectAffected(rule, projectedEntry, direct, tasks); err != nil {
+				return err
 			}
+			added := projectedEntry
+			added.Row = current
+			delta.Entries = append(delta.Entries, added)
 		}
 		inputs[role.input] = delta
 	}
@@ -1453,23 +1520,451 @@ func ingestTransition(
 	if err := runnable.Plan.Circuit.Step(ctx, inputs, state); err != nil {
 		return err
 	}
-	rowKeys := make([][]byte, 0, len(affected))
-	for _, rowKey := range affected {
+	rowKeys := make([][]byte, 0, len(direct))
+	for _, rowKey := range direct {
 		rowKeys = append(rowKeys, rowKey)
 	}
 	sort.Slice(rowKeys, func(i, j int) bool { return bytes.Compare(rowKeys[i], rowKeys[j]) < 0 })
 	for _, rowKey := range rowKeys {
-		key := keys.NewViewWorkKey(
-			runnable.ViewShortID,
-			runnable.Epoch,
-			keys.ViewWorkRow,
-			rowKey,
-		).Bytes()
-		if err := overlay.put(ctx, key, []byte{}); err != nil {
+		if err := putRowWork(ctx, overlay, runnable, rowKey); err != nil {
 			return err
 		}
 	}
+	if len(tasks) == 0 {
+		return nil
+	}
+	orderedTasks := make([]AffectedTask, 0, len(tasks))
+	for _, task := range tasks {
+		orderedTasks = append(orderedTasks, task)
+	}
+	sort.Slice(orderedTasks, func(i, j int) bool { return compareAffectedTasks(orderedTasks[i], orderedTasks[j]) < 0 })
+	return putAffectedWork(ctx, overlay, runnable, affectedWorkID, AffectedWork{
+		OriginDocShortID: dirty.DocShortID,
+		Tasks:            orderedTasks,
+	})
+}
+
+type affectedTaskKey struct {
+	rule uint32
+	hop  uint16
+	seed string
+}
+
+func affectedRuleForSource(plan *Plan, source dataflow.SourceID) (affectedRule, bool) {
+	for _, rule := range plan.rules {
+		if rule.source == source {
+			return rule, true
+		}
+	}
+	return affectedRule{}, false
+}
+
+func collectAffected(
+	rule affectedRule,
+	entry dataflow.Entry,
+	direct map[string][]byte,
+	tasks map[affectedTaskKey]AffectedTask,
+) error {
+	if len(rule.hops) == 0 {
+		direct[string(entry.DocID)] = bytes.Clone(entry.DocID)
+		return nil
+	}
+	hop := uint16(0)
+	seed := entry.DocID
+	if rule.hops[0].mode == affectedHopDirectFK {
+		var found bool
+		var err error
+		seed, found, err = affectedFK(entry.Row, rule.hops[0].fkIndex)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return nil
+		}
+		hop = 1
+	}
+	if int(hop) == len(rule.hops) {
+		direct[string(seed)] = bytes.Clone(seed)
+		return nil
+	}
+	task := AffectedTask{RuleID: uint32(rule.id), Hop: hop, Seed: bytes.Clone(seed)}
+	tasks[affectedTaskKey{rule: task.RuleID, hop: task.Hop, seed: string(task.Seed)}] = task
 	return nil
+}
+
+func affectedFK(row core.Doc, index int) ([]byte, bool, error) {
+	if index < 0 || index >= len(row.Fields) {
+		return nil, false, corruptf("affected FK index %d is outside projected row width %d", index, len(row.Fields))
+	}
+	if row.Fields[index] == nil {
+		return nil, false, nil
+	}
+	switch value := row.Fields[index].(type) {
+	case string:
+		if value == "" {
+			return nil, false, corruptf("affected FK at index %d is empty", index)
+		}
+		return []byte(value), true, nil
+	case []byte:
+		if len(value) == 0 {
+			return nil, false, corruptf("affected FK at index %d is empty", index)
+		}
+		return bytes.Clone(value), true, nil
+	default:
+		return nil, false, corruptf("affected FK at index %d has type %T", index, row.Fields[index])
+	}
+}
+
+func putRowWork(ctx context.Context, overlay *stagedOverlay, runnable RunnablePlan, rowKey []byte) error {
+	key := keys.NewViewWorkKey(runnable.ViewShortID, runnable.Epoch, keys.ViewWorkRow, rowKey).Bytes()
+	return overlay.put(ctx, key, []byte{})
+}
+
+func putAffectedWork(
+	ctx context.Context,
+	overlay *stagedOverlay,
+	runnable RunnablePlan,
+	workID []byte,
+	work AffectedWork,
+) error {
+	if err := validateAffectedWorkID(workID); err != nil {
+		return corruptf("invalid affected work ID: %v", err)
+	}
+	encoded, err := EncodeAffectedWork(work)
+	if err != nil {
+		return err
+	}
+	key := keys.NewViewWorkKey(
+		runnable.ViewShortID,
+		runnable.Epoch,
+		keys.ViewWorkContinuation,
+		workID,
+	).Bytes()
+	existing, found, err := overlay.get(ctx, key)
+	if err != nil {
+		return err
+	}
+	if found {
+		continuation, err := DecodeContinuation(workID, existing)
+		if err != nil || continuation.Kind != ContinuationAffected || !bytes.Equal(existing, encoded) {
+			return corruptf("affected work key %q collides with different durable work", key)
+		}
+		return nil
+	}
+	return overlay.put(ctx, key, encoded)
+}
+
+var errAffectedDeadline = errors.New("affected continuation soft deadline")
+
+func processAffectedWork(ctx context.Context, runner *unitRunner, plans []RunnablePlan) error {
+	if !runner.canStart() {
+		return nil
+	}
+	for _, runnable := range plans {
+		if !runner.canStart() {
+			return nil
+		}
+		prefix := keys.NewViewWorkKindPrefix(
+			runnable.ViewShortID,
+			runnable.Epoch,
+			keys.ViewWorkContinuation,
+		).Bytes()
+		remaining := 0
+		if runner.budget.MaxEntries != 0 {
+			remaining = runner.budget.MaxEntries - runner.completed
+		}
+		pairs := make([]rawPair, 0, remaining)
+		err := runner.overlay.scanPrefix(ctx, prefix, runner.budget.SoftDeadline, func(pair rawPair) (bool, error) {
+			key, err := keys.DecodeViewWorkKey(pair.key)
+			if err != nil || key.ViewShortID != runnable.ViewShortID || key.Epoch != runnable.Epoch ||
+				key.Kind != keys.ViewWorkContinuation {
+				return false, corruptf("invalid continuation work key %q", pair.key)
+			}
+			continuation, err := DecodeContinuation(key.WorkID, pair.value)
+			if err != nil {
+				return false, corruptf("decode continuation work %q: %v", pair.key, err)
+			}
+			if continuation.Kind == ContinuationGroup {
+				return true, nil
+			}
+			pairs = append(pairs, pair)
+			return remaining == 0 || len(pairs) < remaining, nil
+		})
+		if err != nil {
+			return attributeViewCorruption(runnable.ViewShortID, err)
+		}
+		for _, pair := range pairs {
+			workKey, _ := keys.DecodeViewWorkKey(pair.key)
+			continuation, _ := DecodeContinuation(workKey.WorkID, pair.value)
+			work := continuation.Affected
+			applied, err := runner.run(unitIdentity{
+				kind:        "continuation",
+				viewShortID: runnable.ViewShortID,
+				epoch:       runnable.Epoch,
+				docShortID:  work.OriginDocShortID,
+			}, func(child *stagedOverlay) error {
+				return advanceAffectedWork(ctx, runner, child, runnable, pair.key, work)
+			})
+			if errors.Is(err, errAffectedDeadline) {
+				return nil
+			}
+			if err != nil {
+				return attributeViewCorruption(runnable.ViewShortID, err)
+			}
+			if !applied {
+				return nil
+			}
+		}
+	}
+	return nil
+}
+
+func advanceAffectedWork(
+	ctx context.Context,
+	runner *unitRunner,
+	overlay *stagedOverlay,
+	runnable RunnablePlan,
+	workKey []byte,
+	work AffectedWork,
+) error {
+	if uint64(work.TaskIndex) >= uint64(len(work.Tasks)) {
+		return corruptf("affected work has invalid task index %d", work.TaskIndex)
+	}
+	task := work.Tasks[work.TaskIndex]
+	rule, ok := runnable.Plan.rules[affectedRuleID(task.RuleID)]
+	if !ok || rule.id == 0 || uint32(rule.id) != task.RuleID {
+		return corruptf("affected work references unknown rule %d", task.RuleID)
+	}
+	if int(task.Hop) >= len(rule.hops) {
+		return corruptf("affected work rule %d starts at invalid hop %d", task.RuleID, task.Hop)
+	}
+	expectedHop := int(task.Hop)
+	for _, frame := range work.Frames {
+		if int(frame.Hop) >= len(rule.hops) || int(frame.Hop) < expectedHop {
+			return corruptf("affected work rule %d has invalid frame hop %d", task.RuleID, frame.Hop)
+		}
+		for expectedHop < int(frame.Hop) {
+			if rule.hops[expectedHop].mode != affectedHopDirectFK {
+				return corruptf("affected work rule %d frame skips reverse hop %d", task.RuleID, expectedHop)
+			}
+			expectedHop++
+		}
+		if rule.hops[frame.Hop].mode != affectedHopReverseScan {
+			return corruptf("affected work rule %d has non-reverse frame hop %d", task.RuleID, frame.Hop)
+		}
+		expectedHop = int(frame.Hop) + 1
+	}
+
+	if len(work.Frames) == 0 {
+		return descendAffected(ctx, runner, overlay, runnable, workKey, &work, rule, task.Seed, int(task.Hop), false)
+	}
+	return scanAffectedFrame(ctx, runner, overlay, runnable, workKey, &work, rule)
+}
+
+func descendAffected(
+	ctx context.Context,
+	runner *unitRunner,
+	overlay *stagedOverlay,
+	runnable RunnablePlan,
+	workKey []byte,
+	work *AffectedWork,
+	rule affectedRule,
+	seed []byte,
+	hopIndex int,
+	reverseRead bool,
+) error {
+	for hopIndex < len(rule.hops) {
+		hop := rule.hops[hopIndex]
+		switch hop.mode {
+		case affectedHopDirectFK:
+			currentRoleID := rule.source
+			if hopIndex > 0 {
+				currentRoleID = rule.hops[hopIndex-1].parent
+			}
+			role, ok := runnable.Plan.Roles[currentRoleID]
+			if !ok {
+				return corruptf("affected rule %d references missing role %q", rule.id, currentRoleID)
+			}
+			entry, found, err := scanTraceSingleton(ctx, overlay, runnable, role.baseID, seed)
+			if err != nil {
+				return err
+			}
+			if !found {
+				return finishAffectedBranch(ctx, overlay, workKey, work)
+			}
+			seed, found, err = affectedFK(entry.Row, hop.fkIndex)
+			if err != nil {
+				return err
+			}
+			if !found {
+				return finishAffectedBranch(ctx, overlay, workKey, work)
+			}
+			hopIndex++
+		case affectedHopReverseScan:
+			if hopIndex > int(^uint16(0)) {
+				return corruptf("affected rule %d exceeds persisted hop width", rule.id)
+			}
+			work.Frames = append(work.Frames, AffectedFrame{
+				Hop:      uint16(hopIndex),
+				IndexKey: bytes.Clone(seed),
+			})
+			if reverseRead {
+				return storeAffectedCursor(ctx, overlay, workKey, *work)
+			}
+			return scanAffectedFrame(ctx, runner, overlay, runnable, workKey, work, rule)
+		default:
+			return corruptf("affected rule %d has invalid hop mode %d", rule.id, hop.mode)
+		}
+	}
+	if err := putRowWork(ctx, overlay, runnable, seed); err != nil {
+		return err
+	}
+	return finishAffectedBranch(ctx, overlay, workKey, work)
+}
+
+func scanAffectedFrame(
+	ctx context.Context,
+	runner *unitRunner,
+	overlay *stagedOverlay,
+	runnable RunnablePlan,
+	workKey []byte,
+	work *AffectedWork,
+	rule affectedRule,
+) error {
+	frameIndex := len(work.Frames) - 1
+	frame := &work.Frames[frameIndex]
+	hop := rule.hops[frame.Hop]
+	entry, found, exhausted, err := scanTraceAfter(
+		ctx,
+		overlay,
+		runnable,
+		hop.arrangementID,
+		frame.IndexKey,
+		frame.AfterDocShortID,
+		runner.budget.SoftDeadline,
+	)
+	if err != nil {
+		return err
+	}
+	if !found {
+		if !exhausted {
+			return errAffectedDeadline
+		}
+		work.Frames = work.Frames[:frameIndex]
+		return finishAffectedBranch(ctx, overlay, workKey, work)
+	}
+	frame.AfterDocShortID = entry.DocShortID
+	return descendAffected(ctx, runner, overlay, runnable, workKey, work, rule, entry.DocID, int(frame.Hop)+1, true)
+}
+
+func finishAffectedBranch(ctx context.Context, overlay *stagedOverlay, workKey []byte, work *AffectedWork) error {
+	if len(work.Frames) != 0 {
+		return storeAffectedCursor(ctx, overlay, workKey, *work)
+	}
+	if int(work.TaskIndex)+1 == len(work.Tasks) {
+		return overlay.delete(ctx, workKey)
+	}
+	work.TaskIndex++
+	return storeAffectedCursor(ctx, overlay, workKey, *work)
+}
+
+func storeAffectedCursor(ctx context.Context, overlay *stagedOverlay, workKey []byte, work AffectedWork) error {
+	encoded, err := EncodeAffectedWork(work)
+	if err != nil {
+		return err
+	}
+	return overlay.put(ctx, workKey, encoded)
+}
+
+func scanTraceSingleton(
+	ctx context.Context,
+	overlay *stagedOverlay,
+	runnable RunnablePlan,
+	trace dataflow.TraceID,
+	indexKey []byte,
+) (dataflow.Entry, bool, error) {
+	prefix := keys.NewViewTraceIndexPrefix(runnable.ViewShortID, runnable.Epoch, []byte(trace), indexKey).Bytes()
+	var result dataflow.Entry
+	count := 0
+	err := overlay.scanPrefix(ctx, prefix, time.Time{}, func(pair rawPair) (bool, error) {
+		entry, err := decodeTracePair(pair, runnable, trace, indexKey, 0)
+		if err != nil {
+			return false, err
+		}
+		if !bytes.Equal(entry.DocID, indexKey) {
+			return false, corruptf("base trace %q document ID does not match its index key", pair.key)
+		}
+		count++
+		if count > 1 {
+			return false, corruptf("trace %q has duplicate singleton rows", prefix)
+		}
+		result = entry
+		return true, nil
+	})
+	return result, count == 1, err
+}
+
+func scanTraceAfter(
+	ctx context.Context,
+	overlay *stagedOverlay,
+	runnable RunnablePlan,
+	trace dataflow.TraceID,
+	indexKey []byte,
+	afterDocShortID uint64,
+	deadline time.Time,
+) (dataflow.Entry, bool, bool, error) {
+	prefix := keys.NewViewTraceIndexPrefix(runnable.ViewShortID, runnable.Epoch, []byte(trace), indexKey).Bytes()
+	var after []byte
+	if afterDocShortID != 0 {
+		after = keys.NewViewTraceKey(
+			runnable.ViewShortID,
+			runnable.Epoch,
+			[]byte(trace),
+			indexKey,
+			afterDocShortID,
+		).Bytes()
+	}
+	var result dataflow.Entry
+	found := false
+	exhausted, err := overlay.scanPrefixAfter(ctx, prefix, after, deadline, func(pair rawPair) (bool, error) {
+		entry, err := decodeTracePair(pair, runnable, trace, indexKey, afterDocShortID)
+		if err != nil {
+			return false, err
+		}
+		result = entry
+		found = true
+		return false, nil
+	})
+	return result, found, exhausted, err
+}
+
+func decodeTracePair(
+	pair rawPair,
+	runnable RunnablePlan,
+	trace dataflow.TraceID,
+	indexKey []byte,
+	afterDocShortID uint64,
+) (dataflow.Entry, error) {
+	decoded, err := keys.DecodeViewTraceKey(pair.key)
+	if err != nil || decoded.ViewShortID != runnable.ViewShortID || decoded.Epoch != runnable.Epoch ||
+		!bytes.Equal(decoded.TraceID, []byte(trace)) || !bytes.Equal(decoded.IndexKey, indexKey) ||
+		decoded.DocShortID == 0 || decoded.DocShortID <= afterDocShortID {
+		return dataflow.Entry{}, corruptf("invalid or unordered trace key %q", pair.key)
+	}
+	record, err := DecodeTraceRecord(pair.value)
+	if err != nil {
+		return dataflow.Entry{}, corruptf("decode trace %q: %v", pair.key, err)
+	}
+	if len(record.DocID) == 0 {
+		return dataflow.Entry{}, corruptf("trace %q has an empty document ID", pair.key)
+	}
+	return dataflow.Entry{
+		Key:        bytes.Clone(indexKey),
+		DocID:      bytes.Clone(record.DocID),
+		DocShortID: decoded.DocShortID,
+		Row:        record.Row,
+		Sign:       dataflow.Add,
+	}, nil
 }
 
 func processRowWork(ctx context.Context, runner *unitRunner, plans []RunnablePlan) error {

@@ -202,6 +202,35 @@ func TestView_IncrementalClassifierReason(t *testing.T) {
 	testUtils.ExecuteTestCase(t, test)
 }
 
+func TestView_IncrementalClassifierAcceptsSelectedRelation(t *testing.T) {
+	test := testUtils.TestCase{
+		SupportedViewTypes: immutable.Some([]testUtils.ViewType{testUtils.MaterializedViewType}),
+		Actions: []any{
+			&action.AddCollection{SDL: `
+				type Author {
+					name: String
+					books: [Book]
+				}
+				type Book {
+					name: String
+					author: Author
+				}
+			`},
+			&action.AddView{
+				Query: `Author { books { name } }`,
+				SDL: `
+					type AuthorView @materialized(if: true) @materialized(incremental: true) {
+						books: [BookView]
+					}
+					interface BookView { name: String }
+				`,
+			},
+		},
+	}
+
+	testUtils.ExecuteTestCase(t, test)
+}
+
 func TestView_IncrementalClassifierReasons(t *testing.T) {
 	tests := []struct {
 		name   string
@@ -467,27 +496,6 @@ resources:
 				}
 			`,
 			reason: "view_source_policy",
-		},
-		{
-			name: "selected relation",
-			setup: []any{&action.AddCollection{SDL: `
-				type Author {
-					name: String
-					books: [Book]
-				}
-				type Book {
-					name: String
-					author: Author
-				}
-			`}},
-			query: `Author { books { name } }`,
-			sdl: `
-				type AuthorView @materialized(if: true) @materialized(incremental: true) {
-					books: [BookView]
-				}
-				interface BookView { name: String }
-			`,
-			reason: "view_relation_phase3",
 		},
 		{
 			name:  "group by",

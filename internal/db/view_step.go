@@ -75,6 +75,14 @@ func (r *viewStepReader) Scan(ctx context.Context, prefix []byte) (views.StepIte
 	return &viewStepIterator{iterator: iterator}, nil
 }
 
+func (r *viewStepReader) ScanRange(ctx context.Context, start, end []byte) (views.StepIterator, error) {
+	iterator, err := r.txn.Systemstore().Iterator(ctx, corekv.IterOptions{Start: start, End: end})
+	if err != nil {
+		return nil, err
+	}
+	return &viewStepIterator{iterator: iterator}, nil
+}
+
 func (r *viewStepReader) ReadDocument(
 	ctx context.Context,
 	collectionShortID uint32,

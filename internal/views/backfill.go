@@ -15,13 +15,15 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"sort"
 	"strconv"
 )
 
 // BackfillCandidate identifies one source document in scan order.
 type BackfillCandidate struct {
-	CollectionShortID uint32
-	DocShortID        uint64
+	CollectionShortID      uint32
+	DocShortID             uint64
+	ContinuationGeneration [16]byte
 }
 
 // BackfillRequest contains one snapshot-consistent source scan batch.
@@ -53,16 +55,17 @@ func BackfillStep(ctx context.Context, request BackfillRequest) (StepResult, err
 	if deadlineReached(request.Budget.SoftDeadline) {
 		return StepResult{}, nil
 	}
-	if len(request.Plan.Plan.ByCollection) != 1 {
-		return StepResult{}, fmt.Errorf("view backfill: plan must have exactly one source collection")
-	}
-
 	runnable := plans[0]
-	var sourceShortID uint32
-	for collectionShortID := range runnable.Plan.ByCollection {
-		sourceShortID = collectionShortID
+	sourceShortID, source, err := nextBackfillSource(runnable)
+	if err != nil {
+		return StepResult{}, err
 	}
-	source := strconv.FormatUint(uint64(sourceShortID), 10)
+	if sourceShortID == 0 {
+		if len(request.Candidates) != 0 {
+			return StepResult{}, corruptf("view %d has candidates after every source reached EOF", runnable.ViewShortID)
+		}
+		return StepResult{}, nil
+	}
 	cursor, found := runnable.State.ScanCursors[source]
 	if !found {
 		return StepResult{}, corruptf("view %d has no backfill cursor for source %s", runnable.ViewShortID, source)
@@ -80,10 +83,13 @@ func BackfillStep(ctx context.Context, request BackfillRequest) (StepResult, err
 	for index, candidate := range request.Candidates {
 		if candidate.CollectionShortID != sourceShortID {
 			return StepResult{}, corruptf(
-				"backfill candidate source %d does not match plan source %d",
+				"backfill candidate source %d does not match selected source %d",
 				candidate.CollectionShortID,
 				sourceShortID,
 			)
+		}
+		if candidate.ContinuationGeneration == ([16]byte{}) {
+			return StepResult{}, corruptf("backfill candidate %d has no continuation generation", candidate.DocShortID)
 		}
 		if candidate.DocShortID == 0 || candidate.DocShortID <= last {
 			return StepResult{}, corruptf("backfill candidates are not strictly after the durable cursor")
@@ -135,11 +141,15 @@ func BackfillStep(ctx context.Context, request BackfillRequest) (StepResult, err
 				if len(document.Fields) == 0 || document.GetID() == "" {
 					return corruptf("backfill document %d has no logical ID", candidate.DocShortID)
 				}
+				affectedWorkID, err := backfillAffectedWorkID(candidate.ContinuationGeneration)
+				if err != nil {
+					return err
+				}
 				if err := ingestTransition(ctx, child, runnable, DirtyEntry{
 					CollectionShortID: candidate.CollectionShortID,
 					DocShortID:        candidate.DocShortID,
 					DocID:             []byte(document.GetID()),
-				}); err != nil {
+				}, affectedWorkID); err != nil {
 					return err
 				}
 			}
@@ -171,6 +181,9 @@ func BackfillStep(ctx context.Context, request BackfillRequest) (StepResult, err
 		}
 	}
 
+	if err := processAffectedWork(ctx, &runner, plans); err != nil {
+		return StepResult{}, err
+	}
 	if err := processRowWork(ctx, &runner, plans); err != nil {
 		return StepResult{}, err
 	}
@@ -178,6 +191,28 @@ func BackfillStep(ctx context.Context, request BackfillRequest) (StepResult, err
 		return StepResult{}, err
 	}
 	return exportStepResult(overlay, runner.completed), nil
+}
+func nextBackfillSource(runnable RunnablePlan) (uint32, string, error) {
+	sourceShortIDs := make([]uint32, 0, len(runnable.Plan.ByCollection))
+	for sourceShortID := range runnable.Plan.ByCollection {
+		sourceShortIDs = append(sourceShortIDs, sourceShortID)
+	}
+	sort.Slice(sourceShortIDs, func(i, j int) bool { return sourceShortIDs[i] < sourceShortIDs[j] })
+	for _, sourceShortID := range sourceShortIDs {
+		source := strconv.FormatUint(uint64(sourceShortID), 10)
+		cursor, found := runnable.State.ScanCursors[source]
+		if !found {
+			return 0, "", corruptf("view %d has no backfill cursor for source %s", runnable.ViewShortID, source)
+		}
+		_, atEOF, err := decodeBackfillCursor(cursor)
+		if err != nil {
+			return 0, "", corruptf("view %d source %s has malformed backfill cursor", runnable.ViewShortID, source)
+		}
+		if !atEOF {
+			return sourceShortID, source, nil
+		}
+	}
+	return 0, "", nil
 }
 
 func decodeBackfillCursor(cursor []byte) (uint64, bool, error) {

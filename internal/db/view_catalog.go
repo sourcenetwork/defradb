@@ -235,31 +235,21 @@ func (db *DB) compileViewCatalogEntry(
 	definition client.CollectionVersion,
 ) (viewCatalogEntry, error) {
 	sourceName := definition.Query.Value().Query.Name
-	root, err := catalogRootSource(state, sourceName)
-	if err != nil {
+	if _, err := catalogRootSource(state, sourceName); err != nil {
 		return viewCatalogEntry{}, fmt.Errorf("compile view %q: %w", definition.Name, err)
 	}
-	history := state.collectionHistory(root)
-	sort.Slice(history, func(i, j int) bool { return history[i].VersionID < history[j].VersionID })
 
-	sources := make(map[string]client.CollectionVersion, len(history)+1)
-	sources[sourceName] = root
-	migrations := make([]views.MigrationIdentity, 0, len(history))
-	sourceShortIDs := make(map[string]uint32)
-	sourceDefinitions := make(map[uint32]client.CollectionVersion)
-	for _, source := range history {
-		// A synthetic key keeps every version in the compiler manifest while
-		// leaving the query's source-name binding unambiguous.
-		sources["history:"+source.VersionID] = source
-		shortID, ok := sourceShortIDs[source.CollectionID]
-		if !ok {
-			shortID, err = id.GetCollectionShortID(ctx, source.CollectionID)
-			if err != nil {
-				return viewCatalogEntry{}, fmt.Errorf("resolve source %q short ID: %w", source.CollectionID, err)
-			}
-			sourceShortIDs[source.CollectionID] = shortID
+	sources := make(map[string]client.CollectionVersion, len(state.collections)*2)
+	migrations := make([]views.MigrationIdentity, 0, len(state.collections))
+	for _, source := range state.collections {
+		key := source.VersionID
+		if key == "" {
+			key = "collection:" + source.CollectionID + ":" + source.Name
 		}
-		sourceDefinitions[shortID] = source
+		sources[key] = source
+		if source.IsActive {
+			sources["active-name:"+source.Name] = source
+		}
 		if source.PreviousVersion.HasValue() && source.PreviousVersion.Value().Transform.HasValue() {
 			previous := source.PreviousVersion.Value()
 			migrations = append(migrations, views.MigrationIdentity{
@@ -269,8 +259,11 @@ func (db *DB) compileViewCatalogEntry(
 			})
 		}
 	}
-	rootShortID := sourceShortIDs[root.CollectionID]
-	sourceDefinitions[rootShortID] = root
+	if root, ok := state.activeCollectionsByName[sourceName]; ok {
+		sources[sourceName] = root
+	} else if root, ok := state.activeCollectionsByColID[sourceName]; ok {
+		sources[sourceName] = root
+	}
 	sort.Slice(migrations, func(i, j int) bool {
 		if migrations[i].SourceVersionID != migrations[j].SourceVersionID {
 			return migrations[i].SourceVersionID < migrations[j].SourceVersionID
@@ -285,16 +278,33 @@ func (db *DB) compileViewCatalogEntry(
 	if err != nil {
 		return viewCatalogEntry{}, err
 	}
+	sourceCollectionIDs := plan.SourceCollectionIDs()
+	sourceShortIDs := make(map[string]uint32, len(sourceCollectionIDs))
+	sourceDefinitions := make(map[uint32]client.CollectionVersion, len(sourceCollectionIDs))
+	tracked := make([]uint32, 0, len(sourceCollectionIDs))
+	for _, collectionID := range sourceCollectionIDs {
+		source, ok := state.activeCollectionsByColID[collectionID]
+		if !ok {
+			return viewCatalogEntry{}, fmt.Errorf(
+				"compile view %q: source collection %q is not active",
+				definition.Name,
+				collectionID,
+			)
+		}
+		shortID, err := id.GetCollectionShortID(ctx, collectionID)
+		if err != nil {
+			return viewCatalogEntry{}, fmt.Errorf("resolve source %q short ID: %w", collectionID, err)
+		}
+		sourceShortIDs[collectionID] = shortID
+		sourceDefinitions[shortID] = source
+		tracked = append(tracked, shortID)
+	}
 	if err := plan.BindSourceShortIDs(sourceShortIDs); err != nil {
 		return viewCatalogEntry{}, err
 	}
 	viewShortID, err := id.GetCollectionShortID(ctx, definition.CollectionID)
 	if err != nil {
 		return viewCatalogEntry{}, fmt.Errorf("resolve view %q short ID: %w", definition.Name, err)
-	}
-	tracked := make([]uint32, 0, len(sourceShortIDs))
-	for _, sourceShortID := range sourceShortIDs {
-		tracked = append(tracked, sourceShortID)
 	}
 	sort.Slice(tracked, func(i, j int) bool { return tracked[i] < tracked[j] })
 

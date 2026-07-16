@@ -58,6 +58,18 @@ func (r *engineMemoryReader) Scan(_ context.Context, prefix []byte) (StepIterato
 	return &engineMemoryIterator{items: items}, nil
 }
 
+func (r *engineMemoryReader) ScanRange(_ context.Context, start, end []byte) (StepIterator, error) {
+	items := make([]rawPair, 0)
+	for key, value := range r.values {
+		rawKey := []byte(key)
+		if bytes.Compare(rawKey, start) >= 0 && (len(end) == 0 || bytes.Compare(rawKey, end) < 0) {
+			items = append(items, rawPair{key: rawKey, value: bytes.Clone(value)})
+		}
+	}
+	sort.Slice(items, func(i, j int) bool { return bytes.Compare(items[i].key, items[j].key) < 0 })
+	return &engineMemoryIterator{items: items}, nil
+}
+
 func (r *engineMemoryReader) ReadDocument(
 	_ context.Context,
 	collectionShortID uint32,
@@ -387,7 +399,7 @@ func TestDrainStepRowWorkDeadlineStopsBetweenIteratorReads(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, result.Mutations)
 	require.Zero(t, result.CompletedEntries)
-	require.Equal(t, 2, reader.nextCalls[prefix])
+	require.Equal(t, 1, reader.nextCalls[prefix])
 	require.Equal(t, 1, reader.closeCalls[prefix])
 }
 
@@ -1082,6 +1094,276 @@ func TestDrainStepEvaluationErrorAccounting(t *testing.T) {
 		require.Empty(t, underflow.Mutations)
 		require.Zero(t, underflow.CompletedEntries)
 	})
+}
+
+func TestDrainStepFKRepointQueuesOldAndNewRoots(t *testing.T) {
+	view, sources, parent, child, _ := relationCompilerFixture(true)
+	plan, err := Compile(view, sources, nil)
+	require.NoError(t, err)
+	require.NoError(t, plan.BindSourceShortIDs(map[string]uint32{
+		parent.CollectionID: 7,
+		child.CollectionID:  8,
+	}))
+	runnable := RunnablePlan{ViewShortID: 10, Epoch: 1, Plan: plan}
+	reader := newEngineMemoryReader()
+	ref := engineDocRef{collection: 8, document: 1}
+	reader.docs[ref] = core.Doc{
+		Fields: core.DocFields{"child", nil, "title", "old-parent"}, CollectionVersionID: child.VersionID,
+	}
+	enginePutDirty(t, reader, 1, 0, DirtyEntry{
+		CaptureGroupID: [16]byte{1}, GroupSize: 1,
+		CollectionShortID: 8, DocShortID: 1, DocID: []byte("child"),
+	})
+	engineDrainToQuiescence(t, reader, StepRequest{
+		Mode: StepModeTransitionsOnly, Plans: []RunnablePlan{runnable},
+	})
+	delete(reader.values, string(keys.NewViewWorkKey(10, 1, keys.ViewWorkRow, []byte("old-parent")).Bytes()))
+
+	reader.docs[ref] = core.Doc{
+		Fields: core.DocFields{"child", nil, "title", "new-parent"}, CollectionVersionID: child.VersionID,
+	}
+	enginePutDirty(t, reader, 2, 0, DirtyEntry{
+		CaptureGroupID: [16]byte{2}, GroupSize: 1,
+		CollectionShortID: 8, DocShortID: 1, DocID: []byte("child"),
+	})
+	result, err := DrainStep(context.Background(), StepRequest{
+		Reader: reader, Mode: StepModeTransitionsOnly, Plans: []RunnablePlan{runnable},
+		Budget: StepBudget{MaxEntries: 1},
+	})
+	require.NoError(t, err)
+	require.True(t, engineHasPut(result, keys.NewViewWorkKey(10, 1, keys.ViewWorkRow, []byte("old-parent")).Bytes()))
+	require.True(t, engineHasPut(result, keys.NewViewWorkKey(10, 1, keys.ViewWorkRow, []byte("new-parent")).Bytes()))
+}
+
+func TestCollectAffectedDeduplicatesSidesWithoutMergingRoles(t *testing.T) {
+	direct := map[string][]byte{}
+	tasks := map[affectedTaskKey]AffectedTask{}
+	entry := dataflow.Entry{DocID: []byte("same"), Row: core.Doc{Fields: core.DocFields{"same"}}}
+	firstRole := affectedRule{
+		id: 1, source: "self-role-1",
+		hops: []affectedHop{{parent: rootSourceID, mode: affectedHopReverseScan, arrangementID: "one"}},
+	}
+	secondRole := affectedRule{
+		id: 2, source: "self-role-2",
+		hops: []affectedHop{{parent: rootSourceID, mode: affectedHopReverseScan, arrangementID: "two"}},
+	}
+	require.NoError(t, collectAffected(firstRole, entry, direct, tasks))
+	require.NoError(t, collectAffected(firstRole, entry, direct, tasks))
+	require.Len(t, tasks, 1, "old/new sides for one role coalesce")
+	require.NoError(t, collectAffected(secondRole, entry, direct, tasks))
+	require.Len(t, tasks, 2, "distinct self-relation roles retain distinct traversal rules")
+}
+
+func TestPutAffectedWorkAcceptsExactReplayAndRejectsCollision(t *testing.T) {
+	reader := newEngineMemoryReader()
+	overlay := newStagedOverlay(reader)
+	runnable := engineAffectedRunnable()
+	workID, err := dirtyAffectedWorkID([16]byte{4}, 0)
+	require.NoError(t, err)
+	work := AffectedWork{
+		OriginDocShortID: 1,
+		Tasks:            []AffectedTask{{RuleID: 1, Hop: 0, Seed: []byte("seed")}},
+	}
+	require.NoError(t, putAffectedWork(context.Background(), overlay, runnable, workID, work))
+	require.NoError(t, putAffectedWork(context.Background(), overlay, runnable, workID, work))
+	work.OriginDocShortID = 2
+	require.ErrorIs(t, putAffectedWork(context.Background(), overlay, runnable, workID, work), ErrCorruptViewState)
+}
+
+func TestDrainStepAffectedContinuationMixedHopsCursorAndRowAreAtomic(t *testing.T) {
+	reader := newEngineMemoryReader()
+	runnable := engineAffectedRunnable()
+	workID, err := dirtyAffectedWorkID([16]byte{1}, 0)
+	require.NoError(t, err)
+	work := AffectedWork{
+		OriginDocShortID: 77,
+		Tasks:            []AffectedTask{{RuleID: 1, Hop: 0, Seed: []byte("leaf")}},
+	}
+	encoded, err := EncodeAffectedWork(work)
+	require.NoError(t, err)
+	workKey := keys.NewViewWorkKey(10, 1, keys.ViewWorkContinuation, workID).Bytes()
+	reader.values[string(workKey)] = encoded
+	enginePutRawTrace(t, reader, runnable, "reverse", "leaf", 11, "mid", core.DocFields{"mid", "root"})
+	enginePutRawTrace(t, reader, runnable, "mid.base", "mid", 11, "mid", core.DocFields{"mid", "root"})
+	enginePutSingleDirty(t, reader, 9, 99, "unrelated")
+	enginePutRowWork(reader, runnable, "already-queued")
+
+	first, err := DrainStep(context.Background(), StepRequest{
+		Reader: reader,
+		Mode:   StepModeContinuationsOnly,
+		Plans:  []RunnablePlan{runnable},
+		Budget: StepBudget{MaxEntries: 1},
+	})
+	require.NoError(t, err)
+	require.Equal(t, 1, first.CompletedEntries)
+	require.True(t, engineHasPut(first, keys.NewViewWorkKey(10, 1, keys.ViewWorkRow, []byte("root")).Bytes()))
+	require.True(t, engineHasPut(first, workKey), "the row obligation and exclusive cursor share one proposal")
+	require.False(t, engineMutationDeletes(first, keys.NewViewDirtyKey(9, 0).Bytes()))
+	require.False(t, engineMutationDeletes(first, keys.NewViewWorkKey(10, 1, keys.ViewWorkRow, []byte("already-queued")).Bytes()))
+	reader.apply(first)
+
+	continued, err := DecodeAffectedWork(reader.values[string(workKey)])
+	require.NoError(t, err)
+	require.Equal(t, []AffectedFrame{{Hop: 0, IndexKey: []byte("leaf"), AfterDocShortID: 11}}, continued.Frames)
+
+	second, err := DrainStep(context.Background(), StepRequest{
+		Reader: reader,
+		Mode:   StepModeContinuationsOnly,
+		Plans:  []RunnablePlan{runnable},
+		Budget: StepBudget{MaxEntries: 1},
+	})
+	require.NoError(t, err)
+	require.Equal(t, 1, second.CompletedEntries)
+	require.True(t, engineMutationDeletes(second, workKey))
+}
+func TestDrainStepAffectedContinuationNestedReverseDeadBranchResumesOneEventAtATime(t *testing.T) {
+	reader := newEngineMemoryReader()
+	runnable := engineTwoReverseRunnable()
+	workID, err := dirtyAffectedWorkID([16]byte{3}, 0)
+	require.NoError(t, err)
+	encoded, err := EncodeAffectedWork(AffectedWork{
+		OriginDocShortID: 90,
+		Tasks:            []AffectedTask{{RuleID: 1, Hop: 0, Seed: []byte("leaf")}},
+	})
+	require.NoError(t, err)
+	workKey := keys.NewViewWorkKey(10, 1, keys.ViewWorkContinuation, workID).Bytes()
+	reader.values[string(workKey)] = encoded
+	enginePutRawTrace(t, reader, runnable, "reverse-0", "leaf", 11, "mid", core.DocFields{"mid"})
+	request := StepRequest{
+		Reader: reader, Mode: StepModeContinuationsOnly, Plans: []RunnablePlan{runnable},
+		Budget: StepBudget{MaxEntries: 1},
+	}
+
+	first, err := DrainStep(context.Background(), request)
+	require.NoError(t, err)
+	require.Equal(t, 1, first.CompletedEntries)
+	require.Empty(t, engineKeysWithPrefixResult(first, keys.NewViewWorkKindPrefix(10, 1, keys.ViewWorkRow).Bytes()))
+	reader.apply(first)
+	work, err := DecodeAffectedWork(reader.values[string(workKey)])
+	require.NoError(t, err)
+	require.Equal(t, []AffectedFrame{
+		{Hop: 0, IndexKey: []byte("leaf"), AfterDocShortID: 11},
+		{Hop: 1, IndexKey: []byte("mid")},
+	}, work.Frames)
+
+	second, err := DrainStep(context.Background(), request)
+	require.NoError(t, err)
+	require.Equal(t, 1, second.CompletedEntries)
+	reader.apply(second)
+	work, err = DecodeAffectedWork(reader.values[string(workKey)])
+	require.NoError(t, err)
+	require.Equal(t, []AffectedFrame{{Hop: 0, IndexKey: []byte("leaf"), AfterDocShortID: 11}}, work.Frames)
+
+	third, err := DrainStep(context.Background(), request)
+	require.NoError(t, err)
+	require.Equal(t, 1, third.CompletedEntries)
+	require.True(t, engineMutationDeletes(third, workKey))
+}
+
+func TestDrainStepAffectedContinuationExactBytesAndDeadline(t *testing.T) {
+	makeReader := func() (*engineMemoryReader, RunnablePlan, []byte) {
+		reader := newEngineMemoryReader()
+		runnable := engineAffectedRunnable()
+		workID, err := dirtyAffectedWorkID([16]byte{2}, 0)
+		require.NoError(t, err)
+		encoded, err := EncodeAffectedWork(AffectedWork{
+			OriginDocShortID: 88,
+			Tasks:            []AffectedTask{{RuleID: 1, Hop: 0, Seed: []byte("missing")}},
+		})
+		require.NoError(t, err)
+		key := keys.NewViewWorkKey(10, 1, keys.ViewWorkContinuation, workID).Bytes()
+		reader.values[string(key)] = encoded
+		return reader, runnable, key
+	}
+
+	reader, runnable, _ := makeReader()
+	proposal, err := DrainStep(context.Background(), StepRequest{
+		Reader: reader, Mode: StepModeContinuationsOnly, Plans: []RunnablePlan{runnable},
+	})
+	require.NoError(t, err)
+	require.NotZero(t, proposal.MutationBytes)
+
+	exactReader, exactRunnable, exactKey := makeReader()
+	exact, err := DrainStep(context.Background(), StepRequest{
+		Reader: exactReader, Mode: StepModeContinuationsOnly, Plans: []RunnablePlan{exactRunnable},
+		Budget: StepBudget{MaxBytes: proposal.MutationBytes},
+	})
+	require.NoError(t, err)
+	require.Equal(t, proposal.MutationBytes, exact.MutationBytes)
+	require.True(t, engineMutationDeletes(exact, exactKey))
+
+	overReader, overRunnable, _ := makeReader()
+	over, err := DrainStep(context.Background(), StepRequest{
+		Reader: overReader, Mode: StepModeContinuationsOnly, Plans: []RunnablePlan{overRunnable},
+		Budget: StepBudget{MaxBytes: proposal.MutationBytes - 1},
+	})
+	var tooLarge *StepUnitTooLargeError
+	require.ErrorAs(t, err, &tooLarge)
+	require.Empty(t, over.Mutations)
+
+	deadlineReader, deadlineRunnable, _ := makeReader()
+	deadline, err := DrainStep(context.Background(), StepRequest{
+		Reader: deadlineReader, Mode: StepModeContinuationsOnly, Plans: []RunnablePlan{deadlineRunnable},
+		Budget: StepBudget{SoftDeadline: time.Now().Add(-time.Second)},
+	})
+	require.NoError(t, err)
+	require.Empty(t, deadline.Mutations)
+	require.Zero(t, deadline.CompletedEntries)
+}
+
+func engineAffectedRunnable() RunnablePlan {
+	leaf := dataflow.SourceID("leaf")
+	mid := dataflow.SourceID("mid")
+	root := rootSourceID
+	plan := &Plan{
+		Circuit: &dataflow.Circuit{},
+		Roles: map[dataflow.SourceID]sourcePlan{
+			leaf: {input: leaf, baseID: "leaf.base"},
+			mid:  {input: mid, baseID: "mid.base"},
+			root: {input: root, baseID: rootBaseTraceID},
+		},
+		ByCollection: map[uint32][]dataflow.SourceID{7: {leaf}},
+		rules: map[affectedRuleID]affectedRule{
+			1: {
+				id: 1, source: leaf,
+				hops: []affectedHop{
+					{parent: mid, mode: affectedHopReverseScan, arrangementID: "reverse"},
+					{parent: root, mode: affectedHopDirectFK, fkIndex: 1},
+				},
+			},
+		},
+	}
+	return RunnablePlan{ViewShortID: 10, Epoch: 1, Plan: plan}
+}
+
+func engineTwoReverseRunnable() RunnablePlan {
+	runnable := engineAffectedRunnable()
+	rule := runnable.Plan.rules[1]
+	rule.hops = []affectedHop{
+		{parent: "mid", mode: affectedHopReverseScan, arrangementID: "reverse-0"},
+		{parent: rootSourceID, mode: affectedHopReverseScan, arrangementID: "reverse-1"},
+	}
+	runnable.Plan.rules[1] = rule
+	return runnable
+}
+
+func enginePutRawTrace(
+	t *testing.T,
+	reader *engineMemoryReader,
+	runnable RunnablePlan,
+	trace dataflow.TraceID,
+	indexKey string,
+	docShortID uint64,
+	docID string,
+	fields core.DocFields,
+) {
+	t.Helper()
+	encoded, err := EncodeTraceRecord(TraceRecord{DocID: []byte(docID), Row: core.Doc{Fields: fields}})
+	require.NoError(t, err)
+	key := keys.NewViewTraceKey(
+		runnable.ViewShortID, runnable.Epoch, []byte(trace), []byte(indexKey), docShortID,
+	).Bytes()
+	reader.values[string(key)] = encoded
 }
 
 func engineRunnablePlan(t *testing.T, viewShortID uint32) RunnablePlan {

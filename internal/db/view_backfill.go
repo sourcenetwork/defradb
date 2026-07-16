@@ -12,11 +12,13 @@ package db
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
 	"sort"
+	"strconv"
 	"time"
 
 	"github.com/sourcenetwork/corekv"
@@ -138,15 +140,14 @@ func (db *DB) runViewBackfill(
 		}
 	}
 
-	sourceShortID, err := backfillSourceShortID(entry.Plan)
+	sourceShortID, cursor, err := backfillSource(entry.Plan, state)
 	if err != nil {
 		snapshot.Discard()
 		return false, false, fmt.Errorf("view %d backfill: %w", entry.ViewShortID, err)
 	}
-	cursor, found := state.ScanCursors[fmt.Sprint(sourceShortID)]
-	if !found {
+	if sourceShortID == 0 {
 		snapshot.Discard()
-		return false, false, fmt.Errorf("view %d backfill: source %d has no cursor", entry.ViewShortID, sourceShortID)
+		return false, true, nil
 	}
 	candidates, atEOF, err := collectViewBackfillCandidates(
 		ctx,
@@ -238,14 +239,29 @@ func readViewBackfillState(
 	return state, true, nil
 }
 
-func backfillSourceShortID(plan *views.Plan) (uint32, error) {
-	if plan == nil || len(plan.ByCollection) != 1 {
-		return 0, fmt.Errorf("plan must have exactly one source collection")
+func backfillSource(plan *views.Plan, state views.ViewState) (uint32, []byte, error) {
+	if plan == nil || len(plan.ByCollection) == 0 {
+		return 0, nil, fmt.Errorf("plan must have at least one source collection")
 	}
+	sourceShortIDs := make([]uint32, 0, len(plan.ByCollection))
 	for sourceShortID := range plan.ByCollection {
-		return sourceShortID, nil
+		sourceShortIDs = append(sourceShortIDs, sourceShortID)
 	}
-	panic("unreachable")
+	sort.Slice(sourceShortIDs, func(i, j int) bool { return sourceShortIDs[i] < sourceShortIDs[j] })
+	for _, sourceShortID := range sourceShortIDs {
+		cursor, found := state.ScanCursors[strconv.FormatUint(uint64(sourceShortID), 10)]
+		if !found {
+			return 0, nil, fmt.Errorf("source %d has no cursor", sourceShortID)
+		}
+		if cursor != nil && len(cursor) == 0 {
+			continue
+		}
+		if cursor != nil && (len(cursor) != 8 || binary.BigEndian.Uint64(cursor) == 0) {
+			return 0, nil, fmt.Errorf("source %d has malformed cursor", sourceShortID)
+		}
+		return sourceShortID, cursor, nil
+	}
+	return 0, nil, nil
 }
 
 // collectViewBackfillCandidates scans active value keys strictly after the
@@ -325,9 +341,17 @@ func collectViewBackfillCandidates(
 			return candidates, false, iterator.Close()
 		}
 		last = key.DocShortID
+		var generation [16]byte
+		if _, err := rand.Read(generation[:]); err != nil {
+			return nil, false, errors.Join(err, iterator.Close())
+		}
+		if generation == ([16]byte{}) {
+			generation[0] = 1
+		}
 		candidates = append(candidates, views.BackfillCandidate{
-			CollectionShortID: collectionShortID,
-			DocShortID:        key.DocShortID,
+			CollectionShortID:      collectionShortID,
+			DocShortID:             key.DocShortID,
+			ContinuationGeneration: generation,
 		})
 	}
 }

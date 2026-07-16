@@ -12,6 +12,7 @@ package views_test
 
 import (
 	"context"
+	"fmt"
 	"sort"
 	"testing"
 
@@ -77,6 +78,7 @@ func TestAssembleRootTraceCardinality(t *testing.T) {
 		outcome, err := plan.Assemble(context.Background(), []byte("root"), state)
 		require.Nil(t, outcome)
 		require.ErrorContains(t, err, "root trace contains multiple rows")
+		require.ErrorIs(t, err, views.ErrCorruptViewState)
 	})
 
 	t.Run("canonically encoded short trace", func(t *testing.T) {
@@ -365,6 +367,473 @@ func TestCompiledFilterMatchesPlannerMapper(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAssembleDeepMixedRelationsInShortIDOrderAndHealing(t *testing.T) {
+	author, book, publisher, bookOutput, publisherOutput := relationAssemblyCollections()
+	query := request.Select{
+		Field: request.Field{Name: author.Name},
+		ChildSelect: request.ChildSelect{Fields: []request.Selection{
+			&request.Select{Field: request.Field{Name: "books"}, ChildSelect: request.ChildSelect{Fields: []request.Selection{
+				&request.Field{Name: "title"},
+				&request.Select{Field: request.Field{Name: "publisher"}, ChildSelect: request.ChildSelect{Fields: []request.Selection{
+					&request.Field{Name: "name"},
+				}}},
+			}}},
+		}},
+	}
+	view := relationAssemblyView(query, []client.CollectionFieldDescription{
+		{Name: request.DocIDFieldName, Kind: client.FieldKind_DocID},
+		{Name: "books", Kind: client.NewCollectionKind(bookOutput.CollectionID, true)},
+	})
+	plan := compileRelationAssemblyPlan(t, view, author, book, publisher, bookOutput, publisherOutput)
+	state := newAssemblyStateStore()
+	stepAssemblyRole(t, plan, state, "root", versionedAssemblyEntry(10, author.VersionID,
+		"author", "Ada", nil,
+	))
+
+	empty, err := plan.Assemble(context.Background(), []byte("author"), state)
+	require.NoError(t, err)
+	require.Equal(t, []core.Doc{}, empty.Row.Fields[1], "a missing to-many relation must be a non-nil empty slice")
+
+	booksRole := "root/s0:5:books"
+	stepAssemblyRole(t, plan, state, booksRole,
+		versionedAssemblyEntry(30, book.VersionID, "book-2", nil, "author", "second", nil, "publisher-2"),
+		versionedAssemblyEntry(20, book.VersionID, "book-1", nil, "author", "first", nil, "publisher-1"),
+	)
+	publisherRole := booksRole + "/s1:9:publisher"
+	stepAssemblyRole(t, plan, state, publisherRole,
+		versionedAssemblyEntry(50, publisher.VersionID, "publisher-1", "First House"),
+	)
+
+	dangling, err := plan.Assemble(context.Background(), []byte("author"), state)
+	require.NoError(t, err)
+	require.Equal(t, []core.Doc{
+		{Fields: core.DocFields{"book-1", "first", core.Doc{Fields: core.DocFields{"publisher-1", "First House"}, CollectionVersionID: publisherOutput.VersionID}}, CollectionVersionID: bookOutput.VersionID},
+		{Fields: core.DocFields{"book-2", "second", nil}, CollectionVersionID: bookOutput.VersionID},
+	}, dangling.Row.Fields[1], "children must be ordered by document short ID and dangling to-one targets must be nil")
+
+	stepAssemblyRole(t, plan, state, publisherRole,
+		versionedAssemblyEntry(40, publisher.VersionID, "publisher-2", "Second House"),
+	)
+	healed, err := plan.Assemble(context.Background(), []byte("author"), state)
+	require.NoError(t, err)
+	require.IsType(t, []core.Doc{}, healed.Row.Fields[1])
+	books, ok := healed.Row.Fields[1].([]core.Doc)
+	require.True(t, ok)
+	require.IsType(t, core.Doc{}, books[0].Fields[2])
+	firstPublisher, ok := books[0].Fields[2].(core.Doc)
+	require.True(t, ok)
+	require.Equal(t, "First House", firstPublisher.Fields[1])
+	require.IsType(t, core.Doc{}, books[1].Fields[2])
+	secondPublisher, ok := books[1].Fields[2].(core.Doc)
+	require.True(t, ok)
+	require.Equal(t, "Second House", secondPublisher.Fields[1], "later target insertion must heal")
+}
+
+func TestAssembleHiddenRelationFilterIsIndependentOfRepeatedSelectedChildren(t *testing.T) {
+	author, book, publisher, bookOutput, publisherOutput := relationAssemblyCollections()
+	visibleFilter := request.Filter{Conditions: map[string]any{
+		"title": map[string]any{connorEqual: "other"},
+	}}
+	query := request.Select{
+		Field: request.Field{Name: author.Name},
+		ChildSelect: request.ChildSelect{
+			Fields: []request.Selection{
+				&request.Select{
+					Field:       request.Field{Name: "books", Alias: immutable.Some("visible")},
+					ChildSelect: request.ChildSelect{Fields: []request.Selection{&request.Field{Name: "title"}}},
+					Filterable:  request.Filterable{Filter: immutable.Some(visibleFilter)},
+				},
+				&request.Select{
+					Field:       request.Field{Name: "books", Alias: immutable.Some("all")},
+					ChildSelect: request.ChildSelect{Fields: []request.Selection{&request.Field{Name: "title"}}},
+				},
+			},
+		},
+		Filterable: request.Filterable{Filter: immutable.Some(request.Filter{Conditions: map[string]any{
+			"books": map[string]any{"title": map[string]any{connorEqual: "wanted"}},
+		}})},
+	}
+	view := relationAssemblyView(query, []client.CollectionFieldDescription{
+		{Name: request.DocIDFieldName, Kind: client.FieldKind_DocID},
+		{Name: "visible", Kind: client.NewCollectionKind(bookOutput.CollectionID, true)},
+		{Name: "all", Kind: client.NewCollectionKind(bookOutput.CollectionID, true)},
+	})
+	plan := compileRelationAssemblyPlan(t, view, author, book, publisher, bookOutput, publisherOutput)
+	state := newAssemblyStateStore()
+	stepAssemblyRole(t, plan, state, "root", versionedAssemblyEntry(1, author.VersionID, "author", "Ada", nil))
+	children := []dataflow.Entry{
+		versionedAssemblyEntry(20, book.VersionID, "wanted", nil, "author", "wanted", nil, nil),
+		versionedAssemblyEntry(10, book.VersionID, "other", nil, "author", "other", nil, nil),
+	}
+	stepAssemblyRole(t, plan, state, "root/s0:5:books", children...)
+	stepAssemblyRole(t, plan, state, "root/s1:5:books", children...)
+	stepAssemblyRole(t, plan, state, "root/f5:books", children...)
+
+	outcome, err := plan.Assemble(context.Background(), []byte("author"), state)
+	require.NoError(t, err)
+	require.NotNil(t, outcome, "the hidden unfiltered role must satisfy the ancestor filter")
+	require.Equal(t, []core.Doc{
+		{Fields: core.DocFields{"other", "other", nil}, CollectionVersionID: bookOutput.VersionID},
+	}, outcome.Row.Fields[1], "a selected child's filter must prune only that occurrence")
+	require.Equal(t, []core.Doc{
+		{Fields: core.DocFields{"other", "other", nil}, CollectionVersionID: bookOutput.VersionID},
+		{Fields: core.DocFields{"wanted", "wanted", nil}, CollectionVersionID: bookOutput.VersionID},
+	}, outcome.Row.Fields[2], "repeated aliases must retain independent roles and filters")
+}
+
+func TestAssembleToOneBothFKDirectionsAndDuplicateReverseTrace(t *testing.T) {
+	left := client.CollectionVersion{
+		Name: "Left", VersionID: "left-v1", CollectionID: "left", IsActive: true,
+		Fields: []client.CollectionFieldDescription{
+			{Name: request.DocIDFieldName, Kind: client.FieldKind_DocID},
+			{Name: "name", Kind: client.FieldKind_STRING},
+			{Name: request.ToFieldID("right"), Kind: client.FieldKind_DocID, IsPrimary: true, RelationName: immutable.Some("pair")},
+			{Name: "right", Kind: client.NewCollectionKind("right", false), IsPrimary: true, RelationName: immutable.Some("pair")},
+		},
+	}
+	right := client.CollectionVersion{
+		Name: "Right", VersionID: "right-v1", CollectionID: "right", IsActive: true,
+		Fields: []client.CollectionFieldDescription{
+			{Name: request.DocIDFieldName, Kind: client.FieldKind_DocID},
+			{Name: "name", Kind: client.FieldKind_STRING},
+			{Name: "left", Kind: client.NewCollectionKind(left.CollectionID, false), RelationName: immutable.Some("pair")},
+		},
+	}
+	output := client.CollectionVersion{
+		Name: "PairOutput", VersionID: "pair-output-v1", CollectionID: "pair-output", IsActive: true,
+		Fields: []client.CollectionFieldDescription{
+			{Name: request.DocIDFieldName, Kind: client.FieldKind_DocID},
+			{Name: "name", Kind: client.FieldKind_STRING},
+		},
+	}
+
+	tests := []struct {
+		name         string
+		root         client.CollectionVersion
+		child        client.CollectionVersion
+		relation     string
+		rootEntry    dataflow.Entry
+		childEntries []dataflow.Entry
+	}{
+		{
+			name: "parent carries FK", root: left, child: right, relation: "right",
+			rootEntry:    versionedAssemblyEntry(1, left.VersionID, "left", "Left", "right", nil),
+			childEntries: []dataflow.Entry{versionedAssemblyEntry(2, right.VersionID, "right", "Right", nil)},
+		},
+		{
+			name: "child carries FK", root: right, child: left, relation: "left",
+			rootEntry:    versionedAssemblyEntry(1, right.VersionID, "right", "Right", nil),
+			childEntries: []dataflow.Entry{versionedAssemblyEntry(2, left.VersionID, "left", "Left", "right", nil)},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			query := request.Select{
+				Field: request.Field{Name: test.root.Name},
+				ChildSelect: request.ChildSelect{Fields: []request.Selection{
+					&request.Select{Field: request.Field{Name: test.relation}, ChildSelect: request.ChildSelect{Fields: []request.Selection{&request.Field{Name: "name"}}}},
+				}},
+			}
+			view := relationAssemblyView(query, []client.CollectionFieldDescription{
+				{Name: request.DocIDFieldName, Kind: client.FieldKind_DocID},
+				{Name: test.relation, Kind: client.NewCollectionKind(output.CollectionID, false)},
+			})
+			plan := compileRelationAssemblyPlan(t, view, test.root, test.child, output)
+			state := newAssemblyStateStore()
+			stepAssemblyRole(t, plan, state, "root", test.rootEntry)
+
+			missing, err := plan.Assemble(context.Background(), test.rootEntry.DocID, state)
+			require.NoError(t, err)
+			require.Nil(t, missing.Row.Fields[1])
+
+			childRole := "root/s0:" + fmt.Sprint(len(test.relation)) + ":" + test.relation
+			stepAssemblyRole(t, plan, state, childRole, test.childEntries[0])
+			healed, err := plan.Assemble(context.Background(), test.rootEntry.DocID, state)
+			require.NoError(t, err)
+			require.IsType(t, core.Doc{}, healed.Row.Fields[1])
+			childDoc, ok := healed.Row.Fields[1].(core.Doc)
+			require.True(t, ok)
+			require.Equal(t, test.child.Name, childDoc.Fields[1])
+			if test.name == "child carries FK" {
+				stepAssemblyRole(t, plan, state, childRole,
+					versionedAssemblyEntry(3, left.VersionID, "other-left", "Other", "right", nil),
+				)
+				corrupt, err := plan.Assemble(context.Background(), test.rootEntry.DocID, state)
+				require.Nil(t, corrupt)
+				require.ErrorIs(t, err, views.ErrCorruptViewState)
+			}
+		})
+	}
+}
+
+func TestAssembleReverseToOneIntoSameOutputSchema(t *testing.T) {
+	left := client.CollectionVersion{
+		Name: "LeftHand", VersionID: "left-v1", CollectionID: "left", IsActive: true,
+		Fields: []client.CollectionFieldDescription{
+			{Name: request.DocIDFieldName, Kind: client.FieldKind_DocID},
+			{Name: request.ToFieldID("holding"), Kind: client.FieldKind_DocID, IsPrimary: true, RelationName: immutable.Some("left-right")},
+			{Name: "name", Kind: client.FieldKind_STRING},
+			{Name: "holding", Kind: client.NewCollectionKind("right", false), IsPrimary: true, RelationName: immutable.Some("left-right")},
+			{Name: "heldBy", Kind: client.NewCollectionKind("right", false), RelationName: immutable.Some("right-left")},
+		},
+	}
+	right := client.CollectionVersion{
+		Name: "RightHand", VersionID: "right-v1", CollectionID: "right", IsActive: true,
+		Fields: []client.CollectionFieldDescription{
+			{Name: request.DocIDFieldName, Kind: client.FieldKind_DocID},
+			{Name: request.ToFieldID("holding"), Kind: client.FieldKind_DocID, IsPrimary: true, RelationName: immutable.Some("right-left")},
+			{Name: "name", Kind: client.FieldKind_STRING},
+			{Name: "holding", Kind: client.NewCollectionKind("left", false), IsPrimary: true, RelationName: immutable.Some("right-left")},
+			{Name: "heldBy", Kind: client.NewCollectionKind("left", false), RelationName: immutable.Some("left-right")},
+		},
+	}
+	query := request.Select{
+		Field: request.Field{Name: left.Name},
+		ChildSelect: request.ChildSelect{Fields: []request.Selection{
+			&request.Field{Name: "name"},
+			&request.Select{Field: request.Field{Name: "heldBy"}, ChildSelect: request.ChildSelect{Fields: []request.Selection{&request.Field{Name: "name"}}}},
+		}},
+	}
+	view := relationAssemblyView(query, []client.CollectionFieldDescription{
+		{Name: request.DocIDFieldName, Kind: client.FieldKind_DocID},
+		{Name: request.ToFieldID("holding"), Kind: client.FieldKind_DocID},
+		{Name: "name", Kind: client.FieldKind_STRING},
+		{Name: "holding", Kind: client.NewSelfKind("", false), IsPrimary: true, RelationName: immutable.Some("hand")},
+		{Name: "heldBy", Kind: client.NewSelfKind("", false), RelationName: immutable.Some("hand")},
+	})
+	view.Name = "HandView"
+	view.IsActive = true
+	plan := compileRelationAssemblyPlan(t, view, left, right)
+	state := newAssemblyStateStore()
+	stepAssemblyRole(t, plan, state, "root",
+		versionedAssemblyEntry(1, left.VersionID, "left", nil, "Left hand", nil, nil),
+	)
+	stepAssemblyRole(t, plan, state, "root/s1:6:heldBy",
+		versionedAssemblyEntry(2, right.VersionID, "right", "left", "Right hand", nil, nil),
+	)
+
+	outcome, err := plan.Assemble(context.Background(), []byte("left"), state)
+	require.NoError(t, err)
+	require.Equal(t, core.DocFields{
+		"left", nil, "Left hand", nil,
+		core.Doc{Fields: core.DocFields{"right", nil, "Right hand", nil, nil}, CollectionVersionID: view.VersionID},
+	}, outcome.Row.Fields)
+}
+
+func TestAssembleFiniteSelfRolesAndHealing(t *testing.T) {
+	employee := client.CollectionVersion{
+		Name: "Employee", VersionID: "employee-v1", CollectionID: "employee", IsActive: true,
+		Fields: []client.CollectionFieldDescription{
+			{Name: request.DocIDFieldName, Kind: client.FieldKind_DocID},
+			{Name: request.ToFieldID("manager"), Kind: client.FieldKind_DocID, IsPrimary: true, RelationName: immutable.Some("org")},
+			{Name: "manager", Kind: client.NewSelfKind("", false), IsPrimary: true, RelationName: immutable.Some("org")},
+			{Name: "reports", Kind: client.NewSelfKind("", true), RelationName: immutable.Some("org")},
+			{Name: "name", Kind: client.FieldKind_STRING},
+		},
+	}
+	query := request.Select{
+		Field: request.Field{Name: employee.Name},
+		ChildSelect: request.ChildSelect{Fields: []request.Selection{
+			&request.Field{Name: "name"},
+			&request.Select{Field: request.Field{Name: "manager", Alias: immutable.Some("boss")}, ChildSelect: request.ChildSelect{Fields: []request.Selection{&request.Field{Name: "name"}}}},
+			&request.Select{Field: request.Field{Name: "reports"}, ChildSelect: request.ChildSelect{Fields: []request.Selection{&request.Field{Name: "name"}}}},
+		}},
+	}
+	view := relationAssemblyView(query, []client.CollectionFieldDescription{
+		{Name: request.DocIDFieldName, Kind: client.FieldKind_DocID},
+		{Name: "name", Kind: client.FieldKind_STRING},
+		{Name: "boss", Kind: client.NewCollectionKind("relation-view", false)},
+		{Name: "reports", Kind: client.NewCollectionKind("relation-view", true)},
+	})
+	view.CollectionID = "relation-view"
+	view.IsActive = true
+	plan := compileRelationAssemblyPlan(t, view, employee, view)
+	state := newAssemblyStateStore()
+	stepAssemblyRole(t, plan, state, "root",
+		versionedAssemblyEntry(1, employee.VersionID, "employee", "boss", nil, nil, "Employee"),
+	)
+
+	dangling, err := plan.Assemble(context.Background(), []byte("employee"), state)
+	require.NoError(t, err)
+	require.Nil(t, dangling.Row.Fields[2])
+	require.Equal(t, []core.Doc{}, dangling.Row.Fields[3])
+
+	stepAssemblyRole(t, plan, state, "root/s1:7:manager",
+		versionedAssemblyEntry(2, employee.VersionID, "boss", nil, nil, nil, "Boss"),
+	)
+	stepAssemblyRole(t, plan, state, "root/s2:7:reports",
+		versionedAssemblyEntry(3, employee.VersionID, "report", "employee", nil, nil, "Report"),
+	)
+	healed, err := plan.Assemble(context.Background(), []byte("employee"), state)
+	require.NoError(t, err)
+	require.IsType(t, core.Doc{}, healed.Row.Fields[2])
+	boss, ok := healed.Row.Fields[2].(core.Doc)
+	require.True(t, ok)
+	require.Equal(t, "Boss", boss.Fields[1])
+	require.IsType(t, []core.Doc{}, healed.Row.Fields[3])
+	reports, ok := healed.Row.Fields[3].([]core.Doc)
+	require.True(t, ok)
+	require.Equal(t, "Report", reports[0].Fields[1])
+}
+
+func TestAssembleRelationTraceCorruption(t *testing.T) {
+	author, book, publisher, bookOutput, publisherOutput := relationAssemblyCollections()
+	query := request.Select{
+		Field: request.Field{Name: author.Name},
+		ChildSelect: request.ChildSelect{Fields: []request.Selection{
+			&request.Select{Field: request.Field{Name: "books"}, ChildSelect: request.ChildSelect{Fields: []request.Selection{&request.Field{Name: "title"}}}},
+		}},
+	}
+	view := relationAssemblyView(query, []client.CollectionFieldDescription{
+		{Name: request.DocIDFieldName, Kind: client.FieldKind_DocID},
+		{Name: "books", Kind: client.NewCollectionKind(bookOutput.CollectionID, true)},
+	})
+	plan := compileRelationAssemblyPlan(t, view, author, book, publisher, bookOutput, publisherOutput)
+	arrange, ok := plan.Circuit.Nodes[dataflow.NodeID("e:root/s0:5:books.arrange")].(dataflow.Arrange)
+	require.True(t, ok)
+
+	tests := []struct {
+		name    string
+		entries []dataflow.Entry
+	}{
+		{
+			name: "arrangement FK mismatch",
+			entries: []dataflow.Entry{{
+				Key: []byte("author"), DocID: []byte("book"), DocShortID: 2, Sign: dataflow.Add,
+				Row: core.Doc{Fields: core.DocFields{nil, nil, "other", "title", nil, nil}, CollectionVersionID: book.VersionID},
+			}},
+		},
+		{
+			name: "non-string FK",
+			entries: []dataflow.Entry{{
+				Key: []byte("author"), DocID: []byte("book"), DocShortID: 2, Sign: dataflow.Add,
+				Row: core.Doc{Fields: core.DocFields{nil, nil, []byte("author"), "title", nil, nil}, CollectionVersionID: book.VersionID},
+			}},
+		},
+		{
+			name: "schema version mismatch",
+			entries: []dataflow.Entry{{
+				Key: []byte("author"), DocID: []byte("book"), DocShortID: 2, Sign: dataflow.Add,
+				Row: core.Doc{Fields: core.DocFields{nil, nil, "author", "title", nil, nil}, CollectionVersionID: "wrong-version"},
+			}},
+		},
+		{
+			name: "duplicate trace identity",
+			entries: []dataflow.Entry{
+				{Key: []byte("author"), DocID: []byte("book"), DocShortID: 2, Sign: dataflow.Add, Row: core.Doc{Fields: core.DocFields{nil, nil, "author", "title", nil, nil}, CollectionVersionID: book.VersionID}},
+				{Key: []byte("author"), DocID: []byte("book"), DocShortID: 3, Sign: dataflow.Add, Row: core.Doc{Fields: core.DocFields{nil, nil, "author", "title", nil, nil}, CollectionVersionID: book.VersionID}},
+			},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			state := newAssemblyStateStore()
+			stepAssemblyRole(t, plan, state, "root", versionedAssemblyEntry(1, author.VersionID, "author", "Ada", nil))
+			for _, entry := range test.entries {
+				require.NoError(t, state.Apply(arrange.Trace, entry))
+			}
+			outcome, err := plan.Assemble(context.Background(), []byte("author"), state)
+			require.Nil(t, outcome)
+			require.ErrorIs(t, err, views.ErrCorruptViewState)
+		})
+	}
+}
+
+func relationAssemblyCollections() (
+	client.CollectionVersion,
+	client.CollectionVersion,
+	client.CollectionVersion,
+	client.CollectionVersion,
+	client.CollectionVersion,
+) {
+	author := client.CollectionVersion{
+		Name: "Author", VersionID: "author-v1", CollectionID: "author", IsActive: true,
+		Fields: []client.CollectionFieldDescription{
+			{Name: request.DocIDFieldName, Kind: client.FieldKind_DocID},
+			{Name: "name", Kind: client.FieldKind_STRING},
+			{Name: "books", Kind: client.NewCollectionKind("book", true), RelationName: immutable.Some("author-books")},
+		},
+	}
+	book := client.CollectionVersion{
+		Name: "Book", VersionID: "book-v1", CollectionID: "book", IsActive: true,
+		Fields: []client.CollectionFieldDescription{
+			{Name: request.DocIDFieldName, Kind: client.FieldKind_DocID},
+			{Name: "author", Kind: client.NewCollectionKind(author.CollectionID, false), IsPrimary: true, RelationName: immutable.Some("author-books")},
+			{Name: request.ToFieldID("author"), Kind: client.FieldKind_DocID, IsPrimary: true, RelationName: immutable.Some("author-books")},
+			{Name: "title", Kind: client.FieldKind_STRING},
+			{Name: "publisher", Kind: client.NewCollectionKind("publisher", false), IsPrimary: true, RelationName: immutable.Some("book-publisher")},
+			{Name: request.ToFieldID("publisher"), Kind: client.FieldKind_DocID, IsPrimary: true, RelationName: immutable.Some("book-publisher")},
+		},
+	}
+	publisher := client.CollectionVersion{
+		Name: "Publisher", VersionID: "publisher-v1", CollectionID: "publisher", IsActive: true,
+		Fields: []client.CollectionFieldDescription{
+			{Name: request.DocIDFieldName, Kind: client.FieldKind_DocID},
+			{Name: "name", Kind: client.FieldKind_STRING},
+		},
+	}
+	publisherOutput := client.CollectionVersion{
+		Name: "PublisherOutput", VersionID: "publisher-output-v1", CollectionID: "publisher-output", IsActive: true,
+		Fields: []client.CollectionFieldDescription{
+			{Name: request.DocIDFieldName, Kind: client.FieldKind_DocID},
+			{Name: "name", Kind: client.FieldKind_STRING},
+		},
+	}
+	bookOutput := client.CollectionVersion{
+		Name: "BookOutput", VersionID: "book-output-v1", CollectionID: "book-output", IsActive: true,
+		Fields: []client.CollectionFieldDescription{
+			{Name: request.DocIDFieldName, Kind: client.FieldKind_DocID},
+			{Name: "title", Kind: client.FieldKind_STRING},
+			{Name: "publisher", Kind: client.NewCollectionKind(publisherOutput.CollectionID, false)},
+		},
+	}
+	return author, book, publisher, bookOutput, publisherOutput
+}
+
+func relationAssemblyView(query request.Select, fields []client.CollectionFieldDescription) client.CollectionVersion {
+	return client.CollectionVersion{
+		Name: "RelationView", VersionID: "relation-view-v1", CollectionID: "relation-view",
+		Query: immutable.Some(client.QuerySource{Query: query}), Fields: fields,
+		IsMaterialized: true, IsIncremental: true,
+	}
+}
+
+func compileRelationAssemblyPlan(
+	t *testing.T,
+	view client.CollectionVersion,
+	collections ...client.CollectionVersion,
+) *views.Plan {
+	t.Helper()
+	sources := make(map[string]client.CollectionVersion, len(collections))
+	for _, collection := range collections {
+		sources[collection.VersionID] = collection
+	}
+	plan, err := views.Compile(view, sources, nil)
+	require.NoError(t, err)
+	return plan
+}
+
+func versionedAssemblyEntry(shortID uint64, version string, values ...any) dataflow.Entry {
+	entry := assemblyEntry(shortID, values...)
+	entry.Row.CollectionVersionID = version
+	return entry
+}
+
+func stepAssemblyRole(
+	t *testing.T,
+	plan *views.Plan,
+	state *assemblyStateStore,
+	role string,
+	entries ...dataflow.Entry,
+) {
+	t.Helper()
+	sourceID := dataflow.SourceID(role)
+	require.Contains(t, plan.Circuit.Inputs, sourceID)
+	require.NoError(t, plan.Circuit.Step(context.Background(), map[dataflow.SourceID]dataflow.Delta{
+		sourceID: {Entries: entries},
+	}, state))
 }
 
 const connorEqual = "_eq"

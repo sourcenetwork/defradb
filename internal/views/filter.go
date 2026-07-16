@@ -84,23 +84,35 @@ func compileRequestFilter(
 	indexes map[string]int,
 	aliases map[string]string,
 ) compiledFilter {
+	scope := &filterScope{
+		fields:  make(map[string]filterBinding, len(indexes)),
+		aliases: make(map[string]filterBinding, len(aliases)),
+	}
+	for name, index := range indexes {
+		scope.fields[name] = filterBinding{index: index}
+	}
+	for alias, fieldName := range aliases {
+		if binding, ok := scope.fields[fieldName]; ok {
+			scope.aliases[alias] = binding
+		}
+	}
+	return compileScopedRequestFilter(filter, scope)
+}
+
+func compileScopedRequestFilter(filter request.Filter, scope *filterScope) compiledFilter {
 	if len(filter.Conditions) == 0 {
 		return nil
 	}
-	return compileFilterMap(filter.Conditions, indexes, aliases)
+	return compileFilterMap(filter.Conditions, scope)
 }
 
-func compileFilterMap(
-	conditions map[string]any,
-	indexes map[string]int,
-	aliases map[string]string,
-) compiledFilter {
+func compileFilterMap(conditions map[string]any, scope *filterScope) compiledFilter {
 	if conditions == nil {
 		return nil
 	}
 	compiled := make(compiledFilter, len(conditions))
 	for name, clause := range conditions {
-		key, value := compileFilterKeyValue(name, clause, indexes, aliases)
+		key, value := compileFilterKeyValue(name, clause, scope)
 		compiled[key] = value
 	}
 	return compiled
@@ -109,12 +121,13 @@ func compileFilterMap(
 func compileFilterKeyValue(
 	name string,
 	clause any,
-	indexes map[string]int,
-	aliases map[string]string,
+	scope *filterScope,
 ) (connor.FilterKey, any) {
 	var key connor.FilterKey
-	if index, ok := resolveFilterIndex(name, indexes, aliases); ok {
-		key = &filterProperty{index: index}
+	innerScope := scope
+	if binding, ok := resolveFilterBinding(scope, name); ok {
+		key = &filterProperty{index: binding.index}
+		innerScope = binding.child
 	} else if strings.HasPrefix(name, "_") {
 		key = &filterOperator{operation: name}
 		if connor.IsOpSimple(name) {
@@ -122,6 +135,7 @@ func compileFilterKeyValue(
 		}
 	} else {
 		key = &filterObjectProperty{name: name}
+		innerScope = nil
 	}
 
 	switch typedClause := clause.(type) {
@@ -129,32 +143,28 @@ func compileFilterKeyValue(
 		result := make([]any, len(typedClause))
 		for i, item := range typedClause {
 			if itemMap, ok := item.(map[string]any); ok {
-				result[i] = map[connor.FilterKey]any(compileFilterMap(itemMap, indexes, aliases))
+				result[i] = map[connor.FilterKey]any(compileFilterMap(itemMap, innerScope))
 			} else {
 				result[i] = item
 			}
 		}
 		return key, result
 	case map[string]any:
-		innerIndexes, innerAliases := indexes, aliases
-		if _, ok := key.(*filterOperator); !ok {
-			innerIndexes, innerAliases = nil, nil
-		}
-		return key, map[connor.FilterKey]any(compileFilterMap(typedClause, innerIndexes, innerAliases))
+		return key, map[connor.FilterKey]any(compileFilterMap(typedClause, innerScope))
 	default:
 		return key, typedClause
 	}
 }
 
-func resolveFilterIndex(name string, indexes map[string]int, aliases map[string]string) (int, bool) {
-	if index, ok := indexes[name]; ok {
-		return index, true
+func resolveFilterBinding(scope *filterScope, name string) (filterBinding, bool) {
+	if scope == nil {
+		return filterBinding{}, false
 	}
-	if fieldName, ok := aliases[name]; ok {
-		index, exists := indexes[fieldName]
-		return index, exists
+	if binding, ok := scope.fields[name]; ok {
+		return binding, true
 	}
-	return 0, false
+	binding, ok := scope.aliases[name]
+	return binding, ok
 }
 
 func (f compiledFilter) Match(document core.Doc) (bool, error) {

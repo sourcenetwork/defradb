@@ -73,6 +73,27 @@ func TestStepViewGCRebuildingIsBoundedAndPreservesCurrentEpoch(t *testing.T) {
 	require.False(t, hasOld)
 }
 
+func TestStepViewGCDeletesOldAffectedAndPreservesCurrentAffected(t *testing.T) {
+	ctx, db, worker := newViewGCTestDB(t)
+	const viewShortID uint32 = 17
+	state := viewGCTestState(views.ViewLifecycleRebuilding, 3)
+	publishViewGCTestCatalog(db, viewShortID)
+	workID, workValue := viewAffectedTestContinuation(t)
+	oldWork := keys.NewViewWorkKey(viewShortID, 2, keys.ViewWorkContinuation, workID).Bytes()
+	currentWork := keys.NewViewWorkKey(viewShortID, 3, keys.ViewWorkContinuation, workID).Bytes()
+	putViewGCTestStateAndKeys(t, ctx, db, state, viewShortID)
+	require.NoError(t, db.commitViewMutations(ctx, []views.Mutation{
+		{Key: oldWork, Value: workValue},
+		{Key: currentWork, Value: workValue},
+	}))
+
+	progressed, err := db.stepViewGC(ctx, worker)
+	require.NoError(t, err)
+	require.True(t, progressed)
+	requireViewGCTestAbsent(t, ctx, db, oldWork)
+	requireViewGCTestPresent(t, ctx, db, currentWork)
+}
+
 func TestStepViewGCMaxBytesContinues(t *testing.T) {
 	ctx, db, worker := newViewGCTestDB(t)
 	const viewShortID uint32 = 8
@@ -157,13 +178,24 @@ func TestStepViewGCPreservesSharedCleanupCursor(t *testing.T) {
 		NextOrdinal: 1, Phase: views.GroupWorkCleanup,
 	})
 	require.NoError(t, err)
+	workID, affectedValue := viewAffectedTestContinuation(t)
+	affectedKey := keys.NewViewWorkKey(
+		viewShortID, 2, keys.ViewWorkContinuation, workID,
+	).Bytes()
 	putViewGCTestStateAndKeys(t, ctx, db, state, viewShortID)
-	require.NoError(t, db.commitViewMutations(ctx, []views.Mutation{{Key: workKey, Value: workValue}}))
+	require.NoError(t, db.commitViewMutations(ctx, []views.Mutation{
+		{Key: workKey, Value: workValue},
+		{Key: affectedKey, Value: affectedValue},
+	}))
 
 	progressed, err := db.stepViewGC(ctx, worker)
 	require.NoError(t, err)
-	require.False(t, progressed)
+	require.True(t, progressed)
+	requireViewGCTestAbsent(t, ctx, db, affectedKey)
 	requireViewGCTestPresent(t, ctx, db, workKey, keys.NewViewStateKey(viewShortID).Bytes())
+	progressed, err = db.stepViewGC(ctx, worker)
+	require.NoError(t, err)
+	require.False(t, progressed)
 	require.NoError(t, db.commitViewMutations(ctx, []views.Mutation{{Key: workKey, Delete: true}}))
 	progressed, err = db.stepViewGC(ctx, worker)
 	require.NoError(t, err)
@@ -227,6 +259,24 @@ func TestStepViewGCCorruptKeyRejectsWholeBatch(t *testing.T) {
 	require.ErrorIs(t, err, views.ErrCorruptViewState)
 	require.False(t, progressed)
 	requireViewGCTestPresent(t, ctx, db, validTrace, corruptTrace, laterRow)
+	require.Equal(t, uint64(0), readViewGCTestState(t, ctx, db, viewShortID).StepCount)
+}
+
+func TestStepViewGCMalformedContinuationRejectsWholeBatch(t *testing.T) {
+	ctx, db, worker := newViewGCTestDB(t)
+	const viewShortID uint32 = 23
+	state := viewGCTestState(views.ViewLifecycleDropping, 2)
+	validRow := keys.NewViewRowKey(viewShortID, 1, []byte("row")).Bytes()
+	malformed := keys.NewViewWorkKey(
+		viewShortID, 2, keys.ViewWorkContinuation, []byte("not-a-valid-work-id"),
+	).Bytes()
+	putViewGCTestStateAndKeys(t, ctx, db, state, viewShortID, validRow)
+	require.NoError(t, db.commitViewMutations(ctx, []views.Mutation{{Key: malformed, Value: []byte{1}}}))
+
+	progressed, err := db.stepViewGC(ctx, worker)
+	require.ErrorIs(t, err, views.ErrCorruptViewState)
+	require.False(t, progressed)
+	requireViewGCTestPresent(t, ctx, db, validRow, malformed)
 	require.Equal(t, uint64(0), readViewGCTestState(t, ctx, db, viewShortID).StepCount)
 }
 

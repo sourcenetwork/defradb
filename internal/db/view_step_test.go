@@ -171,6 +171,36 @@ func TestViewStepReader_GetScanAndSnapshotIsolation(t *testing.T) {
 	})
 }
 
+func TestViewStepReader_ScanRangeUsesInclusiveStartExclusiveEnd(t *testing.T) {
+	forEachViewStepStore(t, func(t *testing.T, ctx context.Context, db *DB) {
+		keys := [][]byte{
+			[]byte("/view-step/range/a"),
+			[]byte("/view-step/range/b"),
+			[]byte("/view-step/range/c"),
+			[]byte("/view-step/range/d"),
+		}
+		mutations := make([]views.Mutation, len(keys))
+		for index, key := range keys {
+			mutations[index] = views.Mutation{Key: key, Value: []byte{byte(index)}}
+		}
+		require.NoError(t, db.commitViewMutations(ctx, mutations))
+
+		snapshot := newViewStepSnapshot(db)
+		defer snapshot.Discard()
+		iterator, err := newViewStepReader(db, snapshot, nil).ScanRange(ctx, keys[1], keys[3])
+		require.NoError(t, err)
+		require.True(t, viewStepNext(t, iterator))
+		require.Equal(t, keys[1], iterator.Key())
+		require.Equal(t, []byte{1}, iterator.Value())
+		require.True(t, viewStepNext(t, iterator))
+		require.Equal(t, keys[2], iterator.Key())
+		require.Equal(t, []byte{2}, iterator.Value())
+		require.False(t, viewStepNext(t, iterator))
+		require.NoError(t, iterator.Close())
+		require.NoError(t, iterator.Close())
+	})
+}
+
 func TestViewStepReader_SnapshotDoesNotObserveLaterCommit(t *testing.T) {
 	for _, factory := range viewStepStoreFactories()[:2] {
 		factory := factory

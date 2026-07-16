@@ -225,6 +225,139 @@ func TestViewCatalogManualCompilationIsDeterministic(t *testing.T) {
 	require.Equal(t, first.Entries[viewShortID].Fingerprint, published.Entries[viewShortID].Fingerprint)
 }
 
+func catalogIncrementalDefinition(t *testing.T, definitions []client.CollectionVersion) client.CollectionVersion {
+	t.Helper()
+	for _, definition := range definitions {
+		if definition.IsIncremental {
+			return definition
+		}
+	}
+	require.FailNow(t, "incremental view definition not returned")
+	return client.CollectionVersion{}
+}
+
+func TestViewCatalogTracksRelationSourceClosure(t *testing.T) {
+	db := newCaptureDB(t)
+	ctx := context.Background()
+	_, err := db.AddCollection(ctx, `
+		type Author { name: String books: [Book] }
+		type Book { name: String author: Author }
+	`)
+	require.NoError(t, err)
+	author, err := db.GetCollectionByName(ctx, "Author")
+	require.NoError(t, err)
+	book, err := db.GetCollectionByName(ctx, "Book")
+	require.NoError(t, err)
+	viewsAdded, err := db.AddView(ctx, `Author { name books { name } }`, `
+		type AuthorRelationView @materialized(if: true, incremental: true) {
+			name: String
+			books: [BookRelationView]
+		}
+		interface BookRelationView { name: String }
+	`)
+	require.NoError(t, err)
+	require.NotEmpty(t, viewsAdded)
+	txn, txnCtx := newCaptureTestTxn(t, db)
+	defer txn.Discard()
+	authorShortID, err := id.GetCollectionShortID(txnCtx, author.Version().CollectionID)
+	require.NoError(t, err)
+	bookShortID, err := id.GetCollectionShortID(txnCtx, book.Version().CollectionID)
+	require.NoError(t, err)
+	viewShortID, err := id.GetCollectionShortID(txnCtx, catalogIncrementalDefinition(t, viewsAdded).CollectionID)
+	require.NoError(t, err)
+	snapshot, err := db.viewCatalog.snapshot()
+	require.NoError(t, err)
+	entry := snapshot.Entries[viewShortID]
+	require.ElementsMatch(t, []uint32{authorShortID, bookShortID}, entry.TrackedSourceShortIDs)
+	require.Equal(t, author.Version(), entry.SourceDefinitions[authorShortID])
+	require.Equal(t, book.Version(), entry.SourceDefinitions[bookShortID])
+	require.ElementsMatch(t, []string{author.Version().CollectionID, book.Version().CollectionID}, entry.Plan.SourceCollectionIDs())
+	require.Contains(t, snapshot.Tracked, authorShortID)
+	require.Contains(t, snapshot.Tracked, bookShortID)
+}
+
+func TestViewCatalogTracksHiddenRelationAndRelatedHistoryOnly(t *testing.T) {
+	db := newCaptureDB(t)
+	ctx := context.Background()
+	_, err := db.AddCollection(ctx, `
+		type Author { name: String books: [Book] }
+		type Book { name: String author: Author }
+	`)
+	require.NoError(t, err)
+	book, err := db.GetCollectionByName(ctx, "Book")
+	require.NoError(t, err)
+	viewsAdded, err := db.AddView(
+		ctx,
+		`Author(filter: {books: {name: {_eq: "wanted"}}}) { name }`,
+		`type HiddenRelationView @materialized(if: true, incremental: true) { name: String }`,
+	)
+	require.NoError(t, err)
+	txn, txnCtx := newCaptureTestTxn(t, db)
+	defer txn.Discard()
+	viewShortID, err := id.GetCollectionShortID(txnCtx, catalogIncrementalDefinition(t, viewsAdded).CollectionID)
+	require.NoError(t, err)
+	bookShortID, err := id.GetCollectionShortID(txnCtx, book.Version().CollectionID)
+	require.NoError(t, err)
+	before, err := db.viewCatalog.snapshot()
+	require.NoError(t, err)
+	require.Contains(t, before.Entries[viewShortID].TrackedSourceShortIDs, bookShortID)
+	require.Len(t, before.Entries[viewShortID].Plan.SourceCollectionIDs(), 2)
+
+	require.NoError(t, db.PatchCollection(
+		ctx,
+		`[{"op":"add","path":"/Book/Fields/-","value":{"Name":"isbn","Kind":"String"}}]`,
+		immutable.None[model.Lens](),
+	))
+	related, err := db.viewCatalog.snapshot()
+	require.NoError(t, err)
+	require.NotEqual(t, before.Entries[viewShortID].Fingerprint, related.Entries[viewShortID].Fingerprint)
+	relatedInvalidations := readCatalogInvalidations(t, db, viewShortID)
+	require.Len(t, relatedInvalidations, 1)
+
+	_, err = db.AddCollection(ctx, `type UnrelatedCatalogSource { value: String }`)
+	require.NoError(t, err)
+	unrelated, err := db.viewCatalog.snapshot()
+	require.NoError(t, err)
+	require.Equal(t, related.Entries[viewShortID].Fingerprint, unrelated.Entries[viewShortID].Fingerprint)
+	require.Len(t, readCatalogInvalidations(t, db, viewShortID), len(relatedInvalidations))
+}
+
+func TestViewCatalogDeduplicatesSelfRelationPhysicalSource(t *testing.T) {
+	db := newCaptureDB(t)
+	ctx := context.Background()
+	_, err := db.AddCollection(ctx, `
+		type Employee {
+			name: String
+			manager: Employee @primary @relation(name: "org")
+			reports: [Employee] @relation(name: "org")
+		}
+	`)
+	require.NoError(t, err)
+	employee, err := db.GetCollectionByName(ctx, "Employee")
+	require.NoError(t, err)
+	viewsAdded, err := db.AddView(ctx, `Employee { name manager { name } reports { name } }`, `
+		type EmployeeRelationView @materialized(if: true, incremental: true) {
+			name: String
+			manager: EmployeeRelationNode
+			reports: [EmployeeRelationNode]
+		}
+		interface EmployeeRelationNode { name: String }
+	`)
+	require.NoError(t, err)
+	txn, txnCtx := newCaptureTestTxn(t, db)
+	defer txn.Discard()
+	employeeShortID, err := id.GetCollectionShortID(txnCtx, employee.Version().CollectionID)
+	require.NoError(t, err)
+	viewShortID, err := id.GetCollectionShortID(txnCtx, catalogIncrementalDefinition(t, viewsAdded).CollectionID)
+	require.NoError(t, err)
+	snapshot, err := db.viewCatalog.snapshot()
+	require.NoError(t, err)
+	entry := snapshot.Entries[viewShortID]
+	require.Equal(t, []uint32{employeeShortID}, entry.TrackedSourceShortIDs)
+	require.Equal(t, []string{employee.Version().CollectionID}, entry.Plan.SourceCollectionIDs())
+	require.Len(t, entry.Plan.ByCollection[employeeShortID], 3)
+}
+
 func publishPlannerCatalog(t *testing.T, db *DB, viewShortID uint32, fingerprint string) {
 	t.Helper()
 	publish, err := db.viewCatalog.preparePublish(viewCatalogSnapshot{

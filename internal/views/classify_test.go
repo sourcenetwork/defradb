@@ -69,6 +69,140 @@ func TestClassifyAccepted(t *testing.T) {
 	}
 }
 
+func TestClassifyAcceptsSelectedAndHiddenRelations(t *testing.T) {
+	root, _, resolver := classifierCollections()
+	tests := map[string]request.Select{
+		"selected relation": {
+			ChildSelect: request.ChildSelect{Fields: []request.Selection{
+				&request.Select{
+					Field: request.Field{Name: "child"},
+					ChildSelect: request.ChildSelect{Fields: []request.Selection{
+						&request.Field{Name: "name"},
+					}},
+				},
+			}},
+		},
+		"deep selected relation": {
+			ChildSelect: request.ChildSelect{Fields: []request.Selection{
+				&request.Select{
+					Field: request.Field{Name: "child"},
+					ChildSelect: request.ChildSelect{Fields: []request.Selection{
+						&request.Select{
+							Field: request.Field{Name: "grand"},
+							ChildSelect: request.ChildSelect{Fields: []request.Selection{
+								&request.Field{Name: "name"},
+							}},
+						},
+					}},
+				},
+			}},
+		},
+		"hidden deep relation filter": {
+			Filterable: request.Filterable{Filter: immutable.Some(request.Filter{Conditions: map[string]any{
+				"child": map[string]any{
+					"grand": map[string]any{"name": map[string]any{"_eq": "target"}},
+				},
+			}})},
+			ChildSelect: request.ChildSelect{Fields: []request.Selection{
+				&request.Field{Name: "title"},
+			}},
+		},
+	}
+
+	for name, query := range tests {
+		t.Run(name, func(t *testing.T) {
+			require.NoError(t, Classify(sourceFor(query), root, resolver, nil))
+		})
+	}
+}
+
+func TestClassifyAcceptsSelfRelations(t *testing.T) {
+	employee := client.CollectionVersion{
+		Name:         "Employee",
+		CollectionID: "employee",
+		Fields: []client.CollectionFieldDescription{
+			{Name: "name", Kind: client.FieldKind_STRING},
+			{Name: "manager", Kind: client.NewSelfKind("", false)},
+			{Name: "reports", Kind: client.NewSelfKind("", true)},
+		},
+	}
+	source := sourceFor(request.Select{
+		Filterable: request.Filterable{Filter: immutable.Some(request.Filter{Conditions: map[string]any{
+			"manager": map[string]any{
+				"reports": map[string]any{"name": map[string]any{"_eq": "target"}},
+			},
+		}})},
+		ChildSelect: request.ChildSelect{Fields: []request.Selection{
+			&request.Select{
+				Field: request.Field{Name: "manager"},
+				ChildSelect: request.ChildSelect{Fields: []request.Selection{
+					&request.Select{Field: request.Field{Name: "reports"}},
+				}},
+			},
+			&request.Select{
+				Field: request.Field{Name: "reports"},
+				ChildSelect: request.ChildSelect{Fields: []request.Selection{
+					&request.Select{Field: request.Field{Name: "manager"}},
+				}},
+			},
+		}},
+	})
+
+	require.NoError(t, Classify(source, employee, collectionResolver(employee), nil))
+}
+
+func TestClassifyAcceptsCircularRelativeSelfRelations(t *testing.T) {
+	left := client.CollectionVersion{
+		Name:         "Left",
+		CollectionID: "circle",
+		Fields: []client.CollectionFieldDescription{
+			{Name: "name", Kind: client.FieldKind_STRING},
+			{Name: "next", Kind: client.NewSelfKind("1", false)},
+		},
+	}
+	right := client.CollectionVersion{
+		Name:         "Right",
+		CollectionID: "circle",
+		Fields: []client.CollectionFieldDescription{
+			{Name: "prev", Kind: client.NewSelfKind("0", false)},
+		},
+	}
+	resolved := 0
+	resolver := func(
+		_ client.CollectionVersion,
+		kind client.FieldKind,
+	) (client.CollectionVersion, bool, error) {
+		self, ok := kind.(*client.SelfKind)
+		if !ok {
+			return client.CollectionVersion{}, false, nil
+		}
+		resolved++
+		if self.RelativeID == "0" {
+			return left, true, nil
+		}
+		if self.RelativeID == "1" {
+			return right, true, nil
+		}
+		return client.CollectionVersion{}, false, nil
+	}
+	source := sourceFor(request.Select{ChildSelect: request.ChildSelect{Fields: []request.Selection{
+		&request.Select{
+			Field: request.Field{Name: "next"},
+			ChildSelect: request.ChildSelect{Fields: []request.Selection{
+				&request.Select{
+					Field: request.Field{Name: "prev"},
+					ChildSelect: request.ChildSelect{Fields: []request.Selection{
+						&request.Field{Name: "name"},
+					}},
+				},
+			}},
+		},
+	}}})
+
+	require.NoError(t, Classify(source, left, resolver, nil))
+	require.Equal(t, 2, resolved)
+}
+
 func TestClassifyPermanentReasons(t *testing.T) {
 	root, child, resolver := classifierCollections()
 	order := immutable.Some(request.OrderBy{})
@@ -253,33 +387,13 @@ func TestClassifyPermanentReasons(t *testing.T) {
 	}
 }
 
-func TestClassifyTemporaryReasons(t *testing.T) {
+func TestClassifyPhase9Reasons(t *testing.T) {
 	root, _, resolver := classifierCollections()
 	tests := []struct {
 		name   string
 		source client.QuerySource
 		code   ReasonCode
 	}{
-		{
-			name: "selected relation",
-			source: sourceFor(request.Select{ChildSelect: request.ChildSelect{Fields: []request.Selection{
-				&request.Select{Field: request.Field{Name: "child"}},
-			}}}),
-			code: ReasonViewRelationPhase3,
-		},
-		{
-			name: "relation-dependent root filter through logical alias nesting",
-			source: sourceFor(request.Select{
-				Filterable: request.Filterable{Filter: immutable.Some(request.Filter{Conditions: map[string]any{
-					request.FilterOpOr: []any{map[string]any{
-						request.AliasFieldName: map[string]any{
-							"child": map[string]any{"name": map[string]any{"_eq": "target"}},
-						},
-					}},
-				}})},
-			}),
-			code: ReasonViewRelationPhase3,
-		},
 		{
 			name: "group by",
 			source: sourceFor(request.Select{
@@ -308,10 +422,18 @@ func TestClassifyTemporaryReasons(t *testing.T) {
 	}
 }
 
-func TestClassifyResolvesAliasedRelationFilters(t *testing.T) {
+func TestClassifyAcceptsAliasedRelationFilters(t *testing.T) {
 	root, child, _ := classifierCollections()
 	root.Fields[2].Name = "zchild"
-	resolver := collectionResolver(root, child, classifierGrandCollection())
+	baseResolver := collectionResolver(root, child, classifierGrandCollection())
+	resolved := 0
+	resolver := func(
+		host client.CollectionVersion,
+		kind client.FieldKind,
+	) (client.CollectionVersion, bool, error) {
+		resolved++
+		return baseResolver(host, kind)
+	}
 	source := sourceFor(request.Select{
 		Filterable: request.Filterable{Filter: immutable.Some(request.Filter{Conditions: map[string]any{
 			request.AliasFieldName: map[string]any{
@@ -320,14 +442,11 @@ func TestClassifyResolvesAliasedRelationFilters(t *testing.T) {
 		}})},
 		ChildSelect: request.ChildSelect{Fields: []request.Selection{&request.Select{
 			Field: request.Field{Name: "zchild", Alias: immutable.Some("kid")},
-		}},
-		}})
+		}}},
+	})
 
-	err := Classify(source, root, resolver, nil)
-	requireReason(t, err, ReasonViewRelationPhase3)
-	var unsupported *UnsupportedError
-	require.ErrorAs(t, err, &unsupported)
-	require.Equal(t, []string{"filter", request.AliasFieldName, "kid"}, unsupported.Path)
+	require.NoError(t, Classify(source, root, resolver, nil))
+	require.Equal(t, 2, resolved)
 }
 
 func TestClassifyResolvesRelatedSourceMetadata(t *testing.T) {
@@ -372,6 +491,28 @@ func TestClassifyResolvesRelatedSourceMetadata(t *testing.T) {
 			requireReason(t, Classify(source, root, resolver, nil), test.code)
 		})
 	}
+}
+
+func TestClassifyResolvesDeepHiddenRelationMetadata(t *testing.T) {
+	root, child, _ := classifierCollections()
+	grand := classifierGrandCollection()
+	grand.Policy = immutable.Some(client.PolicyDescription{ID: "policy"})
+	source := sourceFor(request.Select{
+		Filterable: request.Filterable{Filter: immutable.Some(request.Filter{Conditions: map[string]any{
+			"child": map[string]any{
+				"grand": map[string]any{"name": map[string]any{"_eq": "target"}},
+			},
+		}})},
+		ChildSelect: request.ChildSelect{Fields: []request.Selection{
+			&request.Field{Name: "title"},
+		}},
+	})
+
+	err := Classify(source, root, collectionResolver(root, child, grand), nil)
+	requireReason(t, err, ReasonViewSourcePolicy)
+	var unsupported *UnsupportedError
+	require.ErrorAs(t, err, &unsupported)
+	require.Equal(t, []string{"filter", "child", "grand"}, unsupported.Path)
 }
 
 func TestClassifyInspectsFullSourceHistory(t *testing.T) {
@@ -448,7 +589,9 @@ func TestClassifyDefinitionClausesAreDetectedAtAnyDepth(t *testing.T) {
 }
 
 func TestClassifyIsDeterministic(t *testing.T) {
-	root, _, resolver := classifierCollections()
+	root, child, _ := classifierCollections()
+	child.Policy = immutable.Some(client.PolicyDescription{ID: "policy"})
+	resolver := collectionResolver(root, child, classifierGrandCollection())
 	source := sourceFor(request.Select{
 		Filterable: request.Filterable{Filter: immutable.Some(request.Filter{Conditions: map[string]any{
 			request.FilterOpOr: []any{
@@ -459,13 +602,13 @@ func TestClassifyIsDeterministic(t *testing.T) {
 		ChildSelect: request.ChildSelect{Fields: []request.Selection{
 			&request.Select{Field: request.Field{Name: "other"}},
 			&request.Select{Field: request.Field{Name: "child"}},
-		},
-		}})
+		}},
+	})
 
 	var expected string
 	for i := 0; i < 500; i++ {
 		err := Classify(source, root, resolver, nil)
-		requireReason(t, err, ReasonViewRelationPhase3)
+		requireReason(t, err, ReasonViewSourcePolicy)
 		if i == 0 {
 			expected = err.Error()
 		}

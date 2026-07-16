@@ -23,6 +23,7 @@ import (
 	"github.com/sourcenetwork/defradb/client"
 	"github.com/sourcenetwork/defradb/internal/core"
 	"github.com/sourcenetwork/defradb/internal/datastore"
+	"github.com/sourcenetwork/defradb/internal/db/description"
 	"github.com/sourcenetwork/defradb/internal/db/id"
 	"github.com/sourcenetwork/defradb/internal/keys"
 	"github.com/sourcenetwork/defradb/internal/views"
@@ -57,6 +58,49 @@ type incrementalViewFetcher struct {
 
 var _ planNode = (*incrementalViewFetcher)(nil)
 
+func (p *Planner) incrementalViewMapping(def client.CollectionVersion) (*core.DocumentMapping, error) {
+	type collectionVersion struct {
+		collectionID string
+		versionID    string
+	}
+
+	mappings := map[collectionVersion]*core.DocumentMapping{}
+	var build func(client.CollectionVersion) (*core.DocumentMapping, error)
+	build = func(def client.CollectionVersion) (*core.DocumentMapping, error) {
+		key := collectionVersion{collectionID: def.CollectionID, versionID: def.VersionID}
+		if mapping, ok := mappings[key]; ok {
+			return mapping, nil
+		}
+
+		mapping := core.NewDocumentMapping()
+		mappings[key] = mapping
+		for index, field := range def.Fields {
+			mapping.Add(index, field.Name)
+		}
+		for index, field := range def.Fields {
+			if !field.Kind.IsObject() {
+				continue
+			}
+
+			related, found, err := description.GetRelatedCollection(p.ctx, p.collectionRepository, def, field.Kind)
+			if err != nil {
+				return nil, fmt.Errorf("resolve incremental view field %q: %w", field.Name, err)
+			}
+			if !found {
+				return nil, fmt.Errorf("resolve incremental view field %q: related collection %q not found", field.Name, field.Kind)
+			}
+			child, err := build(related)
+			if err != nil {
+				return nil, err
+			}
+			mapping.SetChildAt(index, child)
+		}
+		return mapping, nil
+	}
+
+	return build(def)
+}
+
 func (p *Planner) newIncrementalViewFetcher(
 	def client.CollectionVersion,
 ) (*incrementalViewFetcher, bool, error) {
@@ -77,9 +121,9 @@ func (p *Planner) newIncrementalViewFetcher(
 		return nil, false, nil
 	}
 
-	mapping := core.NewDocumentMapping()
-	for index, field := range def.Fields {
-		mapping.Add(index, field.Name)
+	mapping, err := p.incrementalViewMapping(def)
+	if err != nil {
+		return nil, false, err
 	}
 	return &incrementalViewFetcher{
 		p:           p,
