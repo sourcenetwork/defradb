@@ -2,7 +2,7 @@
 
 **Status:** Proposed
 **Date:** 2026-07-09
-**Updated:** 2026-07-14
+**Updated:** 2026-07-16
 **Branch:** `jsimnz/x/ivm-dbsp`
 
 This document is self-contained. It describes the problem, the design, and the
@@ -34,9 +34,11 @@ Constraints that shape the design:
   maintenance itself remains asynchronous. Backend transaction serialization
   can delay a commit (§15); maintenance never rejects one.
 - When the worker is caught up, maintained rows must exactly equal what
-  running the view's query from scratch would produce. `VerifyViews`,
-  introduced by this design, checks this invariant, and the incremental-view
-  test matrix calls it after flushing.
+  running the view's query from scratch would produce. The test harness
+  checks this invariant — there is no verify API: the incremental-view test
+  matrix flushes and then asserts the same expected results the
+  direct-evaluation view types produce, and the differential property test
+  compares against a non-materialized shadow view (§14).
 
 ---
 
@@ -474,28 +476,38 @@ One process-local gate, `captureGate`, orders definition publication against
 document commit. Ordinary document commits take its read side across the KV
 commit; definition commits that change incremental tracking or compilation
 take the write side. Its mode is selected once by the shared transaction
-state below. `FlushViews` and `VerifyViews` take no gates at all: they wait
-on snapshots of durable work, never on writers (§15).
+state below. `FlushViews` takes no gates at all: it waits on snapshots of
+durable work, never on writers (§15).
 
 The write path remembers which documents a transaction wrote and stages dirty
-entries immediately before the underlying KV commit. The set must live on
-`datastore.BasicTxn`, not on `db.Txn`: `ensureContextTxn` creates wrapper
-copies that share the same `*BasicTxn`. The shared extension is
-concurrency-safe and stores `(collection short ID, document short ID, docID)`,
-deduplicating repeated writes to one document.
+entries immediately before the underlying KV commit. The requirement is one
+shared capture state per underlying transaction, visible to every wrapper
+clone. It lives entirely in the db layer: an unexported pointer field on
+`db.Txn`, created with the transaction and copied by `ensureContextTxn` — the
+single clone constructor — so all clones share it. `datastore.Txn` is not
+extended; no document or view vocabulary enters the datastore package. The
+shared state is concurrency-safe and stores
+`(collection short ID, document short ID, docID)`, deduplicating repeated
+writes to one document.
 
-`BasicTxn` gains one around-commit coordinator. Unlike the existing
-`OnSuccess` / `OnError` callbacks, which run after the KV commit, it can stage
-KV writes before `underlyingTxn.Commit` and hold cleanup until commit returns.
-All wrapper clones record into shared state; they do not register independent
-lock-taking hooks. That state also records whether the transaction changes
-definitions/compiled plans.
+The capture coordinator runs inside `db.Txn.Commit`, around the call to
+`BasicTxn.Commit`. Unlike the existing `OnSuccess` / `OnError` callbacks,
+which run after the KV commit, it stages KV writes before the underlying
+commit and holds cleanup until commit returns. Clones of an explicit
+transaction no-op their `Commit`, so the coordinator runs exactly once, at
+the creator's commit. This interception point covers every document-writing
+commit: `datastore.NewTxnFrom` has no other document-writing caller (the
+versioned fetcher builds a scratch in-memory transaction), and the storeless
+`TxnShim` is used only by truncate, which capture handles with an
+invalidation marker instead. All wrapper clones record into the shared
+state; they do not register independent lock-taking hooks. That state also
+records whether the transaction changes definitions/compiled plans.
 
 ```go
 // Collection create/save/delete and the P2P merge executor record identities.
 txn.RecordDocumentWrite(colShortID, docShortID, docID)
 
-// The one coordinator chooses exactly one gate mode for this BasicTxn.
+// The one coordinator chooses exactly one gate mode for this transaction.
 // If there are no document writes or compilation changes, it takes no gate.
 if !txn.HasWrittenDocuments() && !txn.ChangesViewCompilation() {
 	return commitUnderlying()
@@ -721,9 +733,9 @@ write. A nonzero count makes the view use direct evaluation of current
 sources, never a partial stored result. With the current shared helpers no
 accepted v1 shape produces such an error (`float64` folds do not
 overflow-check), so this path is exercised by tests; it becomes live when the
-planner adopts checked exact arithmetic. `VerifyViews` inspects the stored
-outcome and compares result-vs-error plus typed error identity, rather than
-treating fallback success as sufficient verification.
+planner adopts checked exact arithmetic. White-box engine tests inspect the
+stored outcome and compare result-vs-error plus typed error identity, rather
+than treating fallback success as sufficient verification.
 
 An evaluation-error outcome is not a row. It retains `docShortID`, and its
 later replacement by a row or deletion is an ordinary outcome write;
@@ -942,10 +954,11 @@ the base trace → affected `{A1}` → assembly finds no root row → stored row
 `/vr/12/1/A1` deleted. The books' arrangement entries remain (their documents
 still exist); they simply have no row to appear in until an A1 exists again.
 
-**7. Flush and verify.** A test does: mutate → `FlushViews(ctx)` (blocks until
-the selected view is caught up) → `VerifyViews` — which runs the stored query
-from scratch and compares the result set to the stored rows. When the worker is
-caught up they must be identical.
+**7. Flush and assert.** A test does: mutate → `FlushViews(ctx)` (blocks until
+the selected view is caught up) → assert the query result. The same test case
+runs under the direct-evaluation view types, so its expected results are
+exactly what running the stored query from scratch produces; when the worker
+is caught up the incremental run must match them.
 
 ---
 
@@ -1026,13 +1039,17 @@ average division. Three mitigations, all mandatory:
   matcher (`internal/connor`), the field-value encoding package, the scalar
   coercion helpers, and the aggregate fold helpers
   (`internal/query/semantics`).
-- `VerifyViews`: evaluates the view from scratch through the normal query path
-  without modifying state. Roots compare as a multiset (definitions carry no
-  order, and no-order query sequence is unspecified); nested arrays remain
-  order-sensitive. Run it in every integration test after a flush.
+- Harness verification, not a verify API: every integration test flushes
+  before asserting, and the same test cases run under the direct-evaluation
+  view types, so the checked-in expected results are the from-scratch oracle
+  the incremental run must match. Roots compare as a multiset (definitions
+  carry no order, and no-order query sequence is unspecified); nested arrays
+  remain order-sensitive.
 - A differential property test from day one: random mutation sequences
-  against randomly generated accepted view shapes; after every flush,
-  verify. This test is the design's real safety net and is not optional.
+  against randomly generated accepted view shapes; after every flush, quiesce
+  mutations and compare the incremental view's rows against a plain
+  non-materialized shadow view over the same definition. This test is the
+  design's real safety net and is not optional.
 
 ---
 
@@ -1062,12 +1079,6 @@ Written plainly for users:
   never arrive; the context bounds the wait, and work committed after Flush
   returns is not covered. Degraded selected views return
   `client.ErrViewDegraded`.
-- `VerifyViews` evaluates the direct query and the incremental serving path
-  in one datastore read snapshot. That snapshot also confirms matching
-  lifecycle/fingerprint and no pending work for the selected views, returning
-  retryable `client.ErrViewsNotCaughtUp` if the check fails, so a concurrent
-  commit cannot create a false success or mismatch — and no writer is ever
-  blocked.
 - The backlog is unbounded and durable. Sustained input above worker
   throughput grows pending work and staleness rather than failing commits;
   status makes the growth visible, and the operator response is repair,
@@ -1119,7 +1130,7 @@ is ever hit.
    source; a non-materialized or manual materialized view over an
    incremental view covers composition. Ceiling: dependent-dirty propagation
    — source-row changes feeding a dependent view's input queue — plus the
-   upstream/downstream closure rules for Flush, Verify, and Repair.
+   upstream/downstream closure rules for Flush and Repair.
 8. **No sync mode.** Every incremental view is asynchronous. A per-view
    synchronous mode (maintained inside the writer's transaction) is possible
    in principle but reintroduces write-path coupling; it is out of scope.
@@ -1134,7 +1145,7 @@ is ever hit.
     comparator at serve time; collection indexes rejoin the fingerprint in
     the same change.
 11. **No admission control and no exclusive barrier.** The backlog is
-    unbounded; Flush and Verify never stall writers. Ceilings: watermark
+    unbounded; Flush never stalls writers. Ceilings: watermark
     admission with a retryable commit error if unbounded growth proves real;
     an opt-in exclusive flush barrier if a terminating flush under sustained
     write load is ever required.
@@ -1162,16 +1173,17 @@ internal/keys/
     datastore_views.go    the seven key families (§6)
 internal/query/semantics/
     aggregate.go          shared aggregate fold helpers, deterministic order
-internal/datastore/
-    txn.go                shared written-doc state and around-commit hook
 internal/planner/
     view_incremental.go   serving node: row scan, lifecycle and fingerprint
                           dispatch
 internal/db/
+    capture.go            shared per-transaction written-document state
+                          (pointer on db.Txn, shared across clones) and the
+                          commit coordinator run from db.Txn.Commit
     views.go              wiring: engine construction and start/stop, the
                           capture gate + commit-time append, definition-
-                          commit notifications, the status/verify/repair/
-                          flush entry points
+                          commit notifications, the status/repair/flush
+                          entry points
     collection_truncate.go
                           durable collection invalidation before root deletes
 ```
@@ -1184,8 +1196,8 @@ and views. `internal/views` imports `client`, `client/request`, `dataflow`,
 never planner or db. The db layer injects document reads, short-ID binding,
 and collection scans; the planner imports `internal/views` only for the row
 codec and serving metadata. The planner already knows how to evaluate a non-materialized
-view directly. Lifecycle fallback, forced direct evaluation of an incremental
-materialized view, and `VerifyViews` are new db/planner integration work.
+view directly. Lifecycle fallback and forced direct evaluation of an
+incremental materialized view are new db/planner integration work.
 
 ---
 
@@ -1204,34 +1216,30 @@ materialized view, and `VerifyViews` are new db/planner integration work.
   classifier reason, all pending work counts/bytes and oldest age,
   recoverable evaluation-error count, durable step count, and build
   progress.
-- New `VerifyViews` evaluates direct and incremental paths in one read
-  snapshot without modifying view state (returning retryable
-  `client.ErrViewsNotCaughtUp` when that snapshot shows pending work), and
-  reports row/nested-value mismatches using §14's multiset-root rule.
 - New `RepairViews` schedules wipe + backfill and returns after scheduling;
   "scheduled" means the rebuilding lifecycle is already durable for each
   selected view. Callers use `FlushViews` to wait for the rebuild itself.
 - New `FlushViews` waits, lock-free, until the selected views are caught up
   or the context ends. It returns immediately for a degraded selected view.
 
-The four new global worker APIs belong on root-only `client.TxnStore`, not
+The three new global worker APIs belong on root-only `client.TxnStore`, not
 `client.Store`: `client.Txn` embeds `Store`, and waiting for or controlling the
 worker through an open user transaction can deadlock, especially on LevelDB.
 HTTP transaction routes reject them. They are also exposed by non-transactional
-HTTP and CLI endpoints. All four reuse the existing
+HTTP and CLI endpoints. All three reuse the existing
 `acpTypes.NodeRefreshViewPerm`: they expose or control the same node-wide cache
 state as `RefreshViews`. The existing `AddView` API comment must note that
 incremental materialization builds asynchronously and can be awaited with
 `FlushViews`.
 
-All four alias the existing `GetCollectionsOptions` selection contract. With
-no options they select active collection versions only: Flush/Verify/Repair
-then keep the incremental views, while `ListViewStatus` keeps all selected
+All three alias the existing `GetCollectionsOptions` selection contract. With
+no options they select active collection versions only: Flush/Repair then
+keep the incremental views, while `ListViewStatus` keeps all selected
 stored views and classifies manual ones on demand. `SetGetInactive(true)` adds
 inactive versions; an explicit `VersionID` selects that exact version even if
 inactive, matching `GetCollections`. `CollectionName`, `CollectionID`, and
 `CollectionSetID` retain their existing meanings. Selecting a stored manual
-view for Flush/Verify/Repair returns `client.ErrViewNotIncremental`.
+view for Flush/Repair returns `client.ErrViewNotIncremental`.
 
 ```go
 // In client/options.
@@ -1242,8 +1250,6 @@ func Views() *ViewOptionsBuilder
 // Methods added to client.TxnStore only.
 ListViewStatus(ctx context.Context,
 	opts ...options.Enumerable[options.ViewOptions]) ([]client.ViewStatus, error)
-VerifyViews(ctx context.Context,
-	opts ...options.Enumerable[options.ViewOptions]) ([]client.ViewVerification, error)
 RepairViews(ctx context.Context,
 	opts ...options.Enumerable[options.ViewOptions]) error
 FlushViews(ctx context.Context,
@@ -1281,40 +1287,11 @@ type ViewBuildProgress struct {
 	SourcesDone  uint64 `json:"sourcesDone"`
 	SourcesTotal uint64 `json:"sourcesTotal"`
 }
-
-// ViewValue's explicit tag is also the JSON representation; Value contains
-// only JSON-native scalar/array/object forms, never a Go interface type name.
-type ViewValue struct {
-	Present bool   `json:"present"`
-	Type    string `json:"type,omitempty"`
-	Value   any    `json:"value,omitempty"`
-}
-type ViewMismatch struct {
-	Path        string    `json:"path"`
-	Direct      ViewValue `json:"direct"`
-	Incremental ViewValue `json:"incremental"`
-}
-type ViewEvaluationError struct {
-	Code    string               `json:"code"`
-	Path    string               `json:"path,omitempty"`
-	Details map[string]ViewValue `json:"details,omitempty"`
-}
-type ViewVerification struct {
-	Name                string               `json:"name"`
-	CollectionID        string               `json:"collectionID"`
-	VersionID           string               `json:"versionID"`
-	DirectRowCount      uint64               `json:"directRowCount"`
-	IncrementalRowCount uint64               `json:"incrementalRowCount"`
-	DirectError         *ViewEvaluationError `json:"directError,omitempty"`
-	IncrementalError    *ViewEvaluationError `json:"incrementalError,omitempty"`
-	Mismatches          []ViewMismatch       `json:"mismatches,omitempty"`
-}
 ```
 
 Lifecycle/type/error strings are stable machine-readable codes; new result
-fields are additive. Semantic row/error mismatches are verification results,
-not transport errors. Public sentinel errors are `client.ErrViewDegraded`,
-retryable `client.ErrViewsNotCaughtUp`, and `client.ErrViewNotIncremental`.
+fields are additive. Public sentinel errors are `client.ErrViewDegraded`
+and `client.ErrViewNotIncremental`.
 HTTP maps lifecycle/selection conflicts to 409, preserving a machine-readable
 error code; context cancellation uses the existing timeout mapping.
 
@@ -1352,8 +1329,10 @@ Called out so they are scoped, not discovered:
    indivisible trace value or encoded row/outcome over the backend limit —
    degrades the view with a reason naming the culprit. Crash tests stop
    after every commit boundary.
-7. **Capture, truncate, and hygiene.** Implement shared `BasicTxn` written-doc
-   state and one mode-selecting around-commit coordinator, including mixed
+7. **Capture, truncate, and hygiene.** Implement the shared per-transaction
+   written-document state (a pointer on `db.Txn`, copied by the clone
+   constructor so all clones share it — a test pins this) and one
+   mode-selecting commit coordinator in `db.Txn.Commit`, including mixed
    definition/document transactions. Add capture-group IDs, random work IDs,
    and startup sequence-counter recovery. Truncate tests cover deleting/ready
    promotion after both crash and live ready-write failure, reader blocking
@@ -1383,10 +1362,9 @@ Called out so they are scoped, not discovered:
     shapes, and flushes before assertions. Add deterministic tests for both
     capture-gate orderings and mixed exclusive commits, writes through a cloned
     transaction followed by owner commit, identity rereads that absorb later
-    writes, immediate Add/Repair→Flush reconciliation, snapshot-consistent
-    Verify under concurrent writers, degraded-view fallback reads and
-    evaluation-error recovery, synced view local enable, view-source
-    rejection, and checked-in property-test seeds.
+    writes, immediate Add/Repair→Flush reconciliation, degraded-view
+    fallback reads and evaluation-error recovery, synced view local enable,
+    view-source rejection, and checked-in property-test seeds.
 12. **Backend tests and benchmarks.** Verify user transactions block without
     lock-order deadlock on a truncating collection on every backend, Flush
     covers all work committed before it was called, and soft-target overruns
