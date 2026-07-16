@@ -122,10 +122,14 @@ type DB struct {
 
 	// lockSet contains and manages the set of locks held and available to this Defra instance.
 	lockSet *lock.LockSet
+	// viewTxnGate keeps worker collection locks out of transactions opened by callers.
+	viewTxnGate sync.RWMutex
 
 	collectionRepository *description.CollectionRepository
 
 	viewCapture *viewCaptureCoordinator
+	viewCatalog *viewPlanCatalog
+	viewWorker  *viewWorker
 }
 
 var _ client.TxnStore = (*DB)(nil)
@@ -183,6 +187,7 @@ func newDB(
 		lockSet:                 lockSet,
 		collectionRepository:    description.NewColCache(lockSet, datastore.NewUnsafeDatastore(rootstore)),
 		viewCapture:             viewCapture,
+		viewCatalog:             newViewPlanCatalog(),
 	}
 
 	lensRuntime, err := newLensRuntime(LensRuntimeType(cfg.LensRuntime))
@@ -232,6 +237,17 @@ func newDB(
 	if err != nil {
 		return nil, err
 	}
+	if err = db.reloadViewCatalog(ctx); err != nil {
+		return nil, err
+	}
+
+	worker, err := newViewWorker(db, defaultViewWorkerConfig())
+	if err != nil {
+		db.ctxCancel()
+		return nil, err
+	}
+	db.viewWorker = worker
+	db.viewWorker.start()
 
 	db.recoveryWG.Go(func() {
 		if err := db.recoverIndexStates(db.ctx); err != nil {
@@ -247,9 +263,20 @@ func (db *DB) NewTxn(readonly bool) (client.Txn, error) {
 	if db.ctx.Err() != nil {
 		return nil, db.ctx.Err()
 	}
-	txnId := db.previousTxnID.Add(1)
-	txn := datastore.NewTxnFrom(db.rootstore, db.lockSet, txnId, readonly, db.blockStoreChunkSize)
-	return wrapDatastoreTxn(txn, db), nil
+	db.viewTxnGate.RLock()
+	txnID := db.previousTxnID.Add(1)
+	db.viewCatalog.registerTxn(txnID)
+	basicTxn := datastore.NewTxnFrom(db.rootstore, db.lockSet, txnID, readonly, db.blockStoreChunkSize)
+	txn := wrapDatastoreTxn(basicTxn, db)
+	var releaseOnce sync.Once
+	release := func() {
+		db.viewCatalog.forgetTxn(txnID)
+		releaseOnce.Do(db.viewTxnGate.RUnlock)
+	}
+	basicTxn.OnSuccess(release)
+	basicTxn.OnError(release)
+	basicTxn.OnDiscard(release)
+	return txn, nil
 }
 
 // publishDocUpdateEvent publishes an update event for a document.
@@ -433,6 +460,9 @@ func (db *DB) Close() {
 	// Wait for the background recovery goroutine to exit before tearing down storage.
 	// The goroutine observes cancellation via db.ctx and will stop promptly.
 	db.recoveryWG.Wait()
+	if db.viewWorker != nil {
+		db.viewWorker.stop()
+	}
 
 	db.events.Close()
 

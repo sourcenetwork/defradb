@@ -11,6 +11,7 @@
 package views
 
 import (
+	"bytes"
 	"reflect"
 	"testing"
 	"time"
@@ -319,6 +320,23 @@ func TestRowOutcomeRejectsInvalidEncoding(t *testing.T) {
 			require.Error(t, err)
 		})
 	}
+}
+
+func TestDecodeRowOutcomeStrictRejectsNoncanonicalAndTrailingBytes(t *testing.T) {
+	row := core.Doc{Fields: core.DocFields{"doc-1"}}
+	encoded, err := EncodeRowOutcome(RowOutcome{DocShortID: 1, Row: &row})
+	require.NoError(t, err)
+	require.Equal(t, []byte{codecVersion, 0x82, 0x01}, encoded[:3])
+
+	noncanonical := append([]byte{codecVersion, 0x82, 0x18, 0x01}, encoded[3:]...)
+	_, err = DecodeRowOutcome(noncanonical)
+	require.NoError(t, err, "the permissive decoder must retain its behavior")
+	_, err = DecodeRowOutcomeStrict(noncanonical)
+	require.ErrorContains(t, err, "not canonically encoded")
+
+	trailing := append(bytes.Clone(encoded), 0x00)
+	_, err = DecodeRowOutcomeStrict(trailing)
+	require.Error(t, err)
 }
 
 func TestDirtyEntryRoundTrip(t *testing.T) {

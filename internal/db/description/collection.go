@@ -135,44 +135,44 @@ func GetCollections(
 		return nil, NewErrGetCollections(err)
 	}
 
-	cols := make([]client.CollectionVersion, 0)
+	versionIDs := make([]string, 0)
+	seenVersionIDs := make(map[string]struct{})
 	for {
-		hasValue, err := iter.Next()
-		if err != nil {
-			if err := iter.Close(); err != nil {
-				return nil, NewErrFailedToCloseCollectionQuery(err)
-			}
-			return nil, NewErrGetCollections(err)
+		hasValue, nextErr := iter.Next()
+		if nextErr != nil {
+			return nil, NewErrGetCollections(errors.Join(nextErr, iter.Close()))
 		}
-
 		if !hasValue {
 			break
 		}
+		versionID := keys.NewCollectionKeyFromString(string(iter.Key())).CollectionID
+		if _, exists := seenVersionIDs[versionID]; !exists {
+			seenVersionIDs[versionID] = struct{}{}
+			versionIDs = append(versionIDs, versionID)
+		}
+	}
+	if err := iter.Close(); err != nil {
+		return nil, NewErrFailedToCloseCollectionQuery(err)
+	}
 
-		key := keys.NewCollectionKeyFromString(string(iter.Key()))
-
-		// We must read via the repository in order to correctly handle collections that may have been
-		// deleted by other (committed) transactions - these must not be read from the store.
-		col, hasValue, err := collectionRepository.TryGet(
-			ctx, CollectionIndex{
-				Kind:  CollectionVersionID,
-				Value: key.CollectionID,
-			},
-		)
+	cols := make([]client.CollectionVersion, 0, len(versionIDs))
+	for _, versionID := range versionIDs {
+		// Repository reads exclude definitions deleted by another committed transaction.
+		col, hasValue, err := collectionRepository.TryGet(ctx, CollectionIndex{
+			Kind:  CollectionVersionID,
+			Value: versionID,
+		})
 		if err != nil {
 			if errors.Is(err, client.ErrCollectionNotFound) {
 				continue
 			}
-			return nil, NewErrGetCollections(errors.Join(err, iter.Close()))
+			return nil, NewErrGetCollections(err)
 		}
-		if !hasValue {
-			continue
+		if hasValue {
+			cols = append(cols, col)
 		}
-
-		cols = append(cols, col)
 	}
-
-	return cols, iter.Close()
+	return cols, nil
 }
 
 // GetActiveCollections returns all active collections in the system.
@@ -189,43 +189,44 @@ func GetActiveCollections(
 		return nil, NewErrGetActiveCollections(err)
 	}
 
-	cols := make([]client.CollectionVersion, 0)
+	collectionIDs := make([]string, 0)
+	seenCollectionIDs := make(map[string]struct{})
 	for {
-		hasValue, err := iter.Next()
-		if err != nil {
-			if err := iter.Close(); err != nil {
-				return nil, NewErrFailedToCloseCollectionQuery(err)
-			}
-			return nil, NewErrGetActiveCollections(err)
+		hasValue, nextErr := iter.Next()
+		if nextErr != nil {
+			return nil, NewErrGetActiveCollections(errors.Join(nextErr, iter.Close()))
 		}
-
 		if !hasValue {
 			break
 		}
-
-		value, err := iter.Value()
-		if err != nil {
-			if err := iter.Close(); err != nil {
-				return nil, NewErrFailedToCloseCollectionQuery(err)
-			}
-			return nil, NewErrGetActiveCollections(err)
+		value, valueErr := iter.Value()
+		if valueErr != nil {
+			return nil, NewErrGetActiveCollections(errors.Join(valueErr, iter.Close()))
 		}
+		collectionID := string(value)
+		if _, exists := seenCollectionIDs[collectionID]; !exists {
+			seenCollectionIDs[collectionID] = struct{}{}
+			collectionIDs = append(collectionIDs, collectionID)
+		}
+	}
+	if err := iter.Close(); err != nil {
+		return nil, NewErrFailedToCloseCollectionQuery(err)
+	}
 
-		col, err := GetCollectionByID(ctx, collectionRepository, string(value))
+	cols := make([]client.CollectionVersion, 0, len(collectionIDs))
+	for _, collectionID := range collectionIDs {
+		col, err := GetCollectionByID(ctx, collectionRepository, collectionID)
 		if err != nil {
 			if errors.Is(err, client.ErrCollectionNotFound) {
 				continue
 			}
-			return nil, errors.Join(err, iter.Close())
+			return nil, err
 		}
-
 		cols = append(cols, col)
 	}
-
 	// Sort the results by ID, so that the order matches that of [GetCollections].
 	sort.Slice(cols, func(i, j int) bool { return cols[i].VersionID < cols[j].VersionID })
-
-	return cols, iter.Close()
+	return cols, nil
 }
 
 func getCollectionVersionIDs(

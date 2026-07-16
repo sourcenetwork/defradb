@@ -45,10 +45,13 @@ type StepReader interface {
 	) (doc core.Doc, found bool, err error)
 }
 
-// RunnablePlan binds a compiled plan to its persistent view namespace.
+// RunnablePlan binds a compiled plan to its persistent view namespace. State
+// optionally enables lifecycle accounting; Epoch remains available to callers
+// that do not yet have a lifecycle record.
 type RunnablePlan struct {
 	ViewShortID uint32
 	Epoch       uint64
+	State       *ViewState
 	Plan        *Plan
 }
 
@@ -59,11 +62,26 @@ type StepBudget struct {
 	SoftDeadline time.Time
 }
 
+// StepMode selects which durable work families a drain step may process.
+type StepMode uint8
+
+const (
+	// StepModeAll preserves the default dirty-then-row drain behavior.
+	StepModeAll StepMode = iota
+	// StepModeTransitionsOnly processes dirty transitions and their cleanup only.
+	StepModeTransitionsOnly
+	// StepModeRowsOnly processes queued rows for the supplied plans only.
+	StepModeRowsOnly
+)
+
 // StepRequest contains all state needed by one pure drain step.
 type StepRequest struct {
-	Reader StepReader
-	Plans  []RunnablePlan
-	Budget StepBudget
+	Reader             StepReader
+	Mode               StepMode
+	Plans              []RunnablePlan
+	CleanupPlans       []RunnablePlan
+	AllowOrphanCleanup bool
+	Budget             StepBudget
 }
 
 // Mutation is one blind engine-state put or delete. Delete distinguishes an
@@ -96,6 +114,26 @@ func (e *CorruptViewStateError) Error() string {
 
 func (e *CorruptViewStateError) Unwrap() error {
 	return ErrCorruptViewState
+}
+
+// ViewStepError attributes a replay-safe failure to one materialized view.
+type ViewStepError struct {
+	ViewShortID uint32
+	Err         error
+}
+
+func (e *ViewStepError) Error() string {
+	return fmt.Sprintf("view %d step failed: %v", e.ViewShortID, e.Err)
+}
+
+func (e *ViewStepError) Unwrap() error { return e.Err }
+
+func attributeViewCorruption(viewShortID uint32, err error) error {
+	var attributed *ViewStepError
+	if errors.As(err, &attributed) || !errors.Is(err, ErrCorruptViewState) {
+		return err
+	}
+	return &ViewStepError{ViewShortID: viewShortID, Err: err}
 }
 
 // StepUnitTooLargeError reports a first indivisible unit that cannot fit a hard
@@ -132,6 +170,10 @@ func DrainStep(ctx context.Context, request StepRequest) (StepResult, error) {
 	if err != nil {
 		return StepResult{}, err
 	}
+	cleanupPlans, err := validateCleanupPlans(request.CleanupPlans)
+	if err != nil {
+		return StepResult{}, err
+	}
 	if err := ctx.Err(); err != nil {
 		return StepResult{}, err
 	}
@@ -139,21 +181,41 @@ func DrainStep(ctx context.Context, request StepRequest) (StepResult, error) {
 		return StepResult{}, nil
 	}
 
-	overlay := newStagedOverlay(request.Reader)
-	runner := unitRunner{ctx: ctx, overlay: overlay, budget: request.Budget}
-
-	group, err := discoverDirtyGroup(ctx, overlay)
+	managedViews, err := validateLifecycleStates(ctx, request.Reader, plans)
 	if err != nil {
 		return StepResult{}, err
 	}
-	assemblyEligible := true
-	if group != nil {
-		assemblyEligible, err = processDirtyGroup(ctx, &runner, plans, *group)
+	overlay := newStagedOverlay(request.Reader)
+	runner := unitRunner{
+		ctx:          ctx,
+		overlay:      overlay,
+		budget:       request.Budget,
+		managedViews: managedViews,
+		countedViews: make(map[uint32]struct{}),
+	}
+
+	assemblyEligible := request.Mode == StepModeRowsOnly
+	if request.Mode != StepModeRowsOnly {
+		group, err := discoverDirtyGroup(ctx, overlay)
 		if err != nil {
 			return StepResult{}, err
 		}
+		assemblyEligible = true
+		if group != nil {
+			assemblyEligible, err = processDirtyGroup(
+				ctx,
+				&runner,
+				plans,
+				cleanupPlans,
+				*group,
+				request.AllowOrphanCleanup,
+			)
+			if err != nil {
+				return StepResult{}, err
+			}
+		}
 	}
-	if assemblyEligible {
+	if request.Mode != StepModeTransitionsOnly && assemblyEligible {
 		if err := processRowWork(ctx, &runner, plans); err != nil {
 			return StepResult{}, err
 		}
@@ -176,6 +238,9 @@ func validateStepRequest(request StepRequest) ([]RunnablePlan, error) {
 	}
 	if request.Budget.MaxEntries < 0 || request.Budget.MaxBytes < 0 {
 		return nil, fmt.Errorf("view drain: hard budgets must not be negative")
+	}
+	if request.Mode > StepModeRowsOnly {
+		return nil, fmt.Errorf("view drain: invalid step mode %d", request.Mode)
 	}
 
 	plans := append([]RunnablePlan(nil), request.Plans...)
@@ -214,6 +279,77 @@ func validateStepRequest(request StepRequest) ([]RunnablePlan, error) {
 		}
 	}
 	return plans, nil
+}
+func validateCleanupPlans(plans []RunnablePlan) ([]RunnablePlan, error) {
+	result := append([]RunnablePlan(nil), plans...)
+	sort.Slice(result, func(i, j int) bool {
+		if result[i].ViewShortID != result[j].ViewShortID {
+			return result[i].ViewShortID < result[j].ViewShortID
+		}
+		return result[i].Epoch < result[j].Epoch
+	})
+	for index, runnable := range result {
+		if runnable.ViewShortID == 0 || runnable.Epoch == 0 {
+			return nil, fmt.Errorf("view drain: invalid cleanup plan at index %d", index)
+		}
+		if runnable.State != nil && runnable.State.BuildEpoch != runnable.Epoch {
+			return nil, fmt.Errorf("view drain: cleanup plan %d state epoch does not match", runnable.ViewShortID)
+		}
+		if index > 0 && result[index-1].ViewShortID == runnable.ViewShortID &&
+			result[index-1].Epoch == runnable.Epoch {
+			return nil, fmt.Errorf(
+				"view drain: duplicate cleanup plan (%d, %d)",
+				runnable.ViewShortID,
+				runnable.Epoch,
+			)
+		}
+	}
+	return result, nil
+}
+
+func validateLifecycleStates(
+	ctx context.Context,
+	reader StepReader,
+	plans []RunnablePlan,
+) (map[uint32]struct{}, error) {
+	managed := make(map[uint32]struct{})
+	for _, runnable := range plans {
+		if runnable.State == nil {
+			continue
+		}
+		if runnable.State.BuildEpoch != runnable.Epoch {
+			return nil, corruptf(
+				"view %d lifecycle build epoch %d does not match runnable epoch %d",
+				runnable.ViewShortID,
+				runnable.State.BuildEpoch,
+				runnable.Epoch,
+			)
+		}
+		if _, duplicate := managed[runnable.ViewShortID]; duplicate {
+			return nil, fmt.Errorf("view drain: multiple lifecycle plans for view %d", runnable.ViewShortID)
+		}
+		expected, err := EncodeViewState(*runnable.State)
+		if err != nil {
+			return nil, fmt.Errorf("view drain: invalid lifecycle state for view %d: %w", runnable.ViewShortID, err)
+		}
+		key := keys.NewViewStateKey(runnable.ViewShortID).Bytes()
+		stored, found, err := reader.Get(ctx, key)
+		if err != nil {
+			return nil, err
+		}
+		if !found {
+			return nil, corruptf("view %d lifecycle state is missing", runnable.ViewShortID)
+		}
+		decoded, err := DecodeViewState(stored)
+		if err != nil {
+			return nil, corruptf("decode lifecycle state for view %d: %v", runnable.ViewShortID, err)
+		}
+		if decoded.BuildEpoch != runnable.Epoch || !bytes.Equal(stored, expected) {
+			return nil, corruptf("view %d lifecycle state does not match runnable plan", runnable.ViewShortID)
+		}
+		managed[runnable.ViewShortID] = struct{}{}
+	}
+	return managed, nil
 }
 
 func deadlineReached(deadline time.Time) bool {
@@ -497,10 +633,12 @@ type unitIdentity struct {
 }
 
 type unitRunner struct {
-	ctx       context.Context
-	overlay   *stagedOverlay
-	budget    StepBudget
-	completed int
+	ctx          context.Context
+	overlay      *stagedOverlay
+	budget       StepBudget
+	completed    int
+	managedViews map[uint32]struct{}
+	countedViews map[uint32]struct{}
 }
 
 func (r *unitRunner) canStart() bool {
@@ -518,6 +656,21 @@ func (r *unitRunner) run(identity unitIdentity, apply func(*stagedOverlay) error
 	child := r.overlay.fork()
 	if err := apply(child); err != nil {
 		return false, err
+	}
+	countedView := false
+	if _, managed := r.managedViews[identity.viewShortID]; managed {
+		if _, counted := r.countedViews[identity.viewShortID]; !counted {
+			if err := r.mutateLifecycleState(child, identity.viewShortID, func(state *ViewState) error {
+				if state.StepCount == ^uint64(0) {
+					return corruptf("view %d step count overflows", identity.viewShortID)
+				}
+				state.StepCount++
+				return nil
+			}); err != nil {
+				return false, err
+			}
+			countedView = true
+		}
 	}
 	if err := r.ctx.Err(); err != nil {
 		return false, err
@@ -539,8 +692,68 @@ func (r *unitRunner) run(identity unitIdentity, apply func(*stagedOverlay) error
 		return false, nil
 	}
 	r.overlay.staged = child.staged
+	if countedView {
+		r.countedViews[identity.viewShortID] = struct{}{}
+	}
 	r.completed++
 	return true, nil
+}
+
+func (r *unitRunner) mutateLifecycleState(
+	overlay *stagedOverlay,
+	viewShortID uint32,
+	mutate func(*ViewState) error,
+) error {
+	if _, managed := r.managedViews[viewShortID]; !managed {
+		return nil
+	}
+	key := keys.NewViewStateKey(viewShortID).Bytes()
+	value, found, err := overlay.get(r.ctx, key)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return corruptf("view %d lifecycle state disappeared during step", viewShortID)
+	}
+	state, err := DecodeViewState(value)
+	if err != nil {
+		return corruptf("decode lifecycle state for view %d: %v", viewShortID, err)
+	}
+	if err := mutate(&state); err != nil {
+		return err
+	}
+	encoded, err := EncodeViewState(state)
+	if err != nil {
+		return corruptf("encode lifecycle state for view %d: %v", viewShortID, err)
+	}
+	return overlay.put(r.ctx, key, encoded)
+}
+
+func (r *unitRunner) accountEvaluationTransition(
+	overlay *stagedOverlay,
+	viewShortID uint32,
+	previous *RowOutcome,
+	next *RowOutcome,
+) error {
+	previousError := previous != nil && previous.EvaluationError != nil
+	nextError := next != nil && next.EvaluationError != nil
+	if previousError == nextError {
+		return nil
+	}
+	return r.mutateLifecycleState(overlay, viewShortID, func(state *ViewState) error {
+		if nextError {
+			if state.EvaluationErrors == ^uint64(0) {
+				return corruptf("view %d evaluation error count overflows", viewShortID)
+			}
+			state.EvaluationErrors++
+			return nil
+		}
+		if state.EvaluationErrors == 0 {
+			return corruptf("view %d evaluation error count underflows", viewShortID)
+		}
+		state.EvaluationErrors--
+		return nil
+	})
 }
 
 type traceStore struct {
@@ -685,6 +898,13 @@ func discoverDirtyGroup(ctx context.Context, overlay *stagedOverlay) (*dirtyGrou
 			return false, nil
 		}
 
+		if group.size != 0 && uint32(len(group.entries)) == group.size {
+			return false, corruptf(
+				"dirty sequence %d has an unexpected ordinal beyond declared group size %d",
+				group.sequence,
+				group.size,
+			)
+		}
 		entry, err := decodeDirtyEntryStrict(pair.value)
 		if err != nil {
 			return false, corruptf("decode dirty key %q: %v", pair.key, err)
@@ -732,29 +952,36 @@ func processDirtyGroup(
 	ctx context.Context,
 	runner *unitRunner,
 	plans []RunnablePlan,
+	cleanupPlans []RunnablePlan,
 	group dirtyGroup,
+	allowOrphanCleanup bool,
 ) (bool, error) {
-	owner, ownerKey, err := findCleanupOwner(ctx, runner.overlay, plans, group)
+	allCleanupPlans := append(append([]RunnablePlan(nil), plans...), cleanupPlans...)
+	owner, ownerKey, err := findCleanupOwner(ctx, runner.overlay, allCleanupPlans, group)
 	if err != nil {
 		return false, err
 	}
 	if owner != nil {
-		return true, resumeCleanup(ctx, runner, plans, group, *owner, ownerKey)
-	}
-	if err := requireWholeDirtyGroup(group); err != nil {
-		return false, err
+		err := resumeCleanup(ctx, runner, allCleanupPlans, group, *owner, ownerKey)
+		return true, attributeViewCorruption(owner.ViewShortID, err)
 	}
 
 	dependent := dependentPlans(plans, group)
 	if len(dependent) == 0 {
-		return false, corruptf("dirty sequence %d has no dependent runnable plan", group.sequence)
+		if !allowOrphanCleanup {
+			return false, corruptf("dirty sequence %d has no dependent runnable plan", group.sequence)
+		}
+		return false, cleanupOrphanGroup(ctx, runner, group)
+	}
+	if err := requireWholeDirtyGroup(group); err != nil {
+		return false, err
 	}
 
 	works := make([]GroupWork, len(dependent))
 	for index, runnable := range dependent {
 		work, found, err := readGroupWork(ctx, runner.overlay, runnable, group.id)
 		if err != nil {
-			return false, err
+			return false, attributeViewCorruption(runnable.ViewShortID, err)
 		}
 		if !found {
 			work = GroupWork{
@@ -765,7 +992,7 @@ func processDirtyGroup(
 			}
 		}
 		if err := validateGroupWorkFor(work, runnable, group, GroupWorkIngest); err != nil {
-			return false, err
+			return false, attributeViewCorruption(runnable.ViewShortID, err)
 		}
 		works[index] = work
 	}
@@ -794,7 +1021,7 @@ func processDirtyGroup(
 				return child.put(ctx, groupWorkKey(runnable, group.id), encoded)
 			})
 			if err != nil {
-				return false, err
+				return false, attributeViewCorruption(runnable.ViewShortID, err)
 			}
 			if !applied {
 				return false, nil
@@ -820,6 +1047,35 @@ func processDirtyGroup(
 		return child.put(ctx, groupWorkKey(ownerRunnable, group.id), encoded)
 	})
 	return true, err
+}
+
+func cleanupOrphanGroup(ctx context.Context, runner *unitRunner, group dirtyGroup) error {
+	if uint32(len(group.entries)) > group.size {
+		return corruptf("orphan dirty sequence %d exceeds declared group size", group.sequence)
+	}
+	for ordinal := uint32(0); ordinal < uint32(len(group.entries)); ordinal++ {
+		if _, ok := group.entries[ordinal]; !ok {
+			return corruptf("orphan dirty sequence %d has a non-contiguous remainder", group.sequence)
+		}
+	}
+	for len(group.entries) != 0 {
+		ordinal := uint32(len(group.entries) - 1)
+		applied, err := runner.run(unitIdentity{
+			kind:     "orphan-cleanup",
+			sequence: group.sequence,
+		}, func(child *stagedOverlay) error {
+			return child.delete(ctx, group.keys[ordinal])
+		})
+		if err != nil {
+			return err
+		}
+		if !applied {
+			return nil
+		}
+		delete(group.entries, ordinal)
+		delete(group.keys, ordinal)
+	}
+	return nil
 }
 
 func requireWholeDirtyGroup(group dirtyGroup) error {
@@ -899,31 +1155,110 @@ func validateGroupWorkFor(
 	return nil
 }
 
+type locatedGroupWork struct {
+	runnable RunnablePlan
+	key      []byte
+	work     GroupWork
+}
+
+func findGroupWorks(
+	ctx context.Context,
+	overlay *stagedOverlay,
+	plans []RunnablePlan,
+	groupID [16]byte,
+) ([]locatedGroupWork, error) {
+	type identity struct {
+		viewID uint32
+		epoch  uint64
+	}
+	byIdentity := make(map[identity]RunnablePlan, len(plans)*2)
+	add := func(item identity, runnable RunnablePlan) {
+		existing, found := byIdentity[item]
+		if !found || existing.Plan == nil || runnable.Plan != nil {
+			byIdentity[item] = runnable
+		}
+	}
+	for _, runnable := range plans {
+		add(identity{viewID: runnable.ViewShortID, epoch: runnable.Epoch}, runnable)
+		if runnable.State != nil && runnable.State.AbandonedThrough != 0 &&
+			runnable.State.AbandonedThrough != runnable.Epoch {
+			abandoned := runnable
+			abandoned.Epoch = runnable.State.AbandonedThrough
+			add(identity{viewID: abandoned.ViewShortID, epoch: abandoned.Epoch}, abandoned)
+		}
+	}
+	identities := make([]identity, 0, len(byIdentity))
+	for item := range byIdentity {
+		identities = append(identities, item)
+	}
+	sort.Slice(identities, func(i, j int) bool {
+		if identities[i].viewID != identities[j].viewID {
+			return identities[i].viewID < identities[j].viewID
+		}
+		return identities[i].epoch < identities[j].epoch
+	})
+
+	result := make([]locatedGroupWork, 0)
+	for _, item := range identities {
+		runnable := byIdentity[item]
+		key := groupWorkKey(runnable, groupID)
+		value, found, err := overlay.get(ctx, key)
+		if err != nil {
+			return nil, err
+		}
+		if !found {
+			continue
+		}
+		work, err := DecodeGroupWork(value)
+		if err != nil {
+			return nil, attributeViewCorruption(
+				runnable.ViewShortID,
+				corruptf("decode group work %q: %v", key, err),
+			)
+		}
+		if work.CaptureGroupID != groupID {
+			return nil, attributeViewCorruption(
+				runnable.ViewShortID,
+				corruptf("group work %q capture ID does not match key", key),
+			)
+		}
+		result = append(result, locatedGroupWork{
+			runnable: runnable,
+			key:      bytes.Clone(key),
+			work:     work,
+		})
+	}
+	return result, nil
+}
+
 func findCleanupOwner(
 	ctx context.Context,
 	overlay *stagedOverlay,
 	plans []RunnablePlan,
 	group dirtyGroup,
 ) (*RunnablePlan, []byte, error) {
+	works, err := findGroupWorks(ctx, overlay, plans, group.id)
+	if err != nil {
+		return nil, nil, err
+	}
 	var owner *RunnablePlan
 	var ownerKey []byte
-	for _, runnable := range plans {
-		work, found, err := readGroupWork(ctx, overlay, runnable, group.id)
-		if err != nil {
-			return nil, nil, err
-		}
-		if !found || work.Phase != GroupWorkCleanup {
+	for _, located := range works {
+		if located.work.Phase != GroupWorkCleanup {
 			continue
 		}
-		if err := validateGroupWorkFor(work, runnable, group, GroupWorkCleanup); err != nil {
-			return nil, nil, err
+		if err := validateGroupWorkFor(located.work, located.runnable, group, GroupWorkCleanup); err != nil {
+			return nil, nil, attributeViewCorruption(located.runnable.ViewShortID, err)
 		}
 		if owner != nil {
-			return nil, nil, corruptf("dirty sequence %d has multiple cleanup owners", group.sequence)
+			return nil, nil, attributeViewCorruption(
+				located.runnable.ViewShortID,
+				corruptf("dirty sequence %d has multiple cleanup owners", group.sequence),
+			)
 		}
-		copy := runnable
+		copy := located.runnable
 		owner = &copy
-		ownerKey = groupWorkKey(runnable, group.id)
+		ownerKey = bytes.Clone(located.key)
 	}
 	return owner, ownerKey, nil
 }
@@ -987,30 +1322,32 @@ func resumeCleanup(
 		work = next
 	}
 
-	for _, runnable := range plans {
-		if runnable.ViewShortID == owner.ViewShortID && runnable.Epoch == owner.Epoch {
+	others, err := findGroupWorks(ctx, runner.overlay, plans, group.id)
+	if err != nil {
+		return err
+	}
+	for _, located := range others {
+		if bytes.Equal(located.key, ownerKey) {
 			continue
 		}
-		other, found, err := readGroupWork(ctx, runner.overlay, runnable, group.id)
-		if err != nil {
-			return err
+		if err := validateGroupWorkFor(located.work, located.runnable, group, GroupWorkIngest); err != nil {
+			return attributeViewCorruption(located.runnable.ViewShortID, err)
 		}
-		if !found {
-			continue
-		}
-		if err := validateGroupWorkFor(other, runnable, group, GroupWorkIngest); err != nil {
-			return err
-		}
-		if other.NextOrdinal != other.GroupSize {
-			return corruptf("cleanup found incomplete cursor for view %d", runnable.ViewShortID)
+		if located.work.NextOrdinal != located.work.GroupSize &&
+			located.runnable.Plan != nil &&
+			(located.runnable.State == nil || located.runnable.Epoch > located.runnable.State.AbandonedThrough) {
+			return attributeViewCorruption(
+				located.runnable.ViewShortID,
+				corruptf("cleanup found incomplete cursor for view %d", located.runnable.ViewShortID),
+			)
 		}
 		applied, err := runner.run(unitIdentity{
 			kind:        "cleanup",
-			viewShortID: runnable.ViewShortID,
-			epoch:       runnable.Epoch,
+			viewShortID: located.runnable.ViewShortID,
+			epoch:       located.runnable.Epoch,
 			sequence:    group.sequence,
 		}, func(child *stagedOverlay) error {
-			return child.delete(ctx, groupWorkKey(runnable, group.id))
+			return child.delete(ctx, located.key)
 		})
 		if err != nil {
 			return err
@@ -1186,10 +1523,21 @@ func processRowWork(ctx context.Context, runner *unitRunner, plans []RunnablePla
 				if err != nil {
 					return err
 				}
+				var previous *RowOutcome
 				if found {
-					if _, err := DecodeRowOutcome(existing); err != nil {
+					decoded, err := DecodeRowOutcomeStrict(existing)
+					if err != nil {
 						return corruptf("decode row outcome %q: %v", storedKey, err)
 					}
+					previous = &decoded
+				}
+				if err := runner.accountEvaluationTransition(
+					child,
+					runnable.ViewShortID,
+					previous,
+					outcome,
+				); err != nil {
+					return err
 				}
 				if outcome == nil {
 					if err := child.delete(ctx, storedKey); err != nil {

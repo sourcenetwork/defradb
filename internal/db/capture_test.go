@@ -33,6 +33,7 @@ func newCaptureDB(t *testing.T) *DB {
 	t.Helper()
 	db, err := newBadgerDB(context.Background())
 	require.NoError(t, err)
+	db.viewWorker.stop()
 	t.Cleanup(db.Close)
 	return db
 }

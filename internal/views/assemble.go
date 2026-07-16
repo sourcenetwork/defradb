@@ -33,6 +33,15 @@ func (p *Plan) Assemble(
 	if !ok {
 		return nil, fmt.Errorf("assemble row %q: root source role is missing", rowKey)
 	}
+	if len(p.view.Fields) <= core.DocIDFieldIndex ||
+		p.view.Fields[core.DocIDFieldIndex].Name != request.DocIDFieldName {
+		return nil, fmt.Errorf(
+			"assemble row %q: view schema must have %q at position %d",
+			rowKey,
+			request.DocIDFieldName,
+			core.DocIDFieldIndex,
+		)
+	}
 
 	entry, found, err := scanSingleRoot(ctx, state, role.baseID, rowKey)
 	if err != nil {
@@ -77,6 +86,8 @@ func (p *Plan) Assemble(
 	for _, assignment := range role.output {
 		row.Fields[assignment.destinationIndex] = entry.Row.Fields[assignment.sourceIndex]
 	}
+	row.Fields[core.DocIDFieldIndex] = string(entry.DocID)
+
 	return &RowOutcome{DocShortID: entry.DocShortID, Row: &row}, nil
 }
 

@@ -44,7 +44,7 @@ func TestAssembleRootTraceCardinality(t *testing.T) {
 		outcome, err := plan.Assemble(context.Background(), []byte("root"), state)
 		require.NoError(t, err)
 		require.Equal(t, uint64(7), outcome.DocShortID)
-		require.Equal(t, core.DocFields{nil, "Ada"}, outcome.Row.Fields)
+		require.Equal(t, core.DocFields{"root", "Ada"}, outcome.Row.Fields)
 		require.Equal(t, "view-v1", outcome.Row.CollectionVersionID)
 	})
 
@@ -114,6 +114,20 @@ func TestAssembleRootTraceCardinality(t *testing.T) {
 	})
 }
 
+func TestAssembleRequiresViewDocIDAtInternalSlot(t *testing.T) {
+	plan := assemblyPlan(t, nil, []request.Selection{&request.Field{Name: "name"}}, []string{
+		"name", request.DocIDFieldName,
+	})
+	state := newAssemblyStateStore()
+	stepAssemblyRows(t, plan, state, assemblyEntry(
+		7, "root", "author", int64(42), "Ada", "other", "keep", nil, "unused",
+	))
+
+	outcome, err := plan.Assemble(context.Background(), []byte("root"), state)
+	require.Nil(t, outcome)
+	require.ErrorContains(t, err, "view schema must have \"_docID\" at position 0")
+}
+
 func TestAssembleFiltersBeforeProjectingInViewSchemaOrder(t *testing.T) {
 	filter := request.Filter{Conditions: map[string]any{
 		request.FilterOpAnd: []any{
@@ -159,8 +173,8 @@ func TestAssembleFiltersBeforeProjectingInViewSchemaOrder(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, outcome)
 	require.Equal(t, uint64(9), outcome.DocShortID)
-	require.Equal(t, core.DocFields{nil, int64(42), "blocked", "Ada", "root", nil}, outcome.Row.Fields,
-		"output uses view schema positions, leaves SDL-only fields nil, and drops query-only fields")
+	require.Equal(t, core.DocFields{"root", int64(42), "blocked", "Ada", "root", nil}, outcome.Row.Fields,
+		"output uses the root identity at the internal slot, assigns aliases, and leaves SDL-only fields nil")
 	require.Equal(t, "view-v1", outcome.Row.CollectionVersionID)
 
 	state = newAssemblyStateStore()
@@ -195,7 +209,7 @@ func TestAssembleFilterResolutionAndNilSemantics(t *testing.T) {
 
 		outcome, err := plan.Assemble(context.Background(), []byte("root"), state)
 		require.NoError(t, err)
-		require.Equal(t, core.DocFields{nil, "aliased value"}, outcome.Row.Fields)
+		require.Equal(t, core.DocFields{"root", "aliased value"}, outcome.Row.Fields)
 	})
 
 	t.Run("JSON explicit nil differs from missing", func(t *testing.T) {

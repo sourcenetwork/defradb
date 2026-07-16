@@ -15,6 +15,7 @@ import (
 	"crypto/rand"
 	"fmt"
 	"math"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -100,11 +101,6 @@ func (c *viewCaptureCoordinator) commit(txn *Txn, capture captureSnapshot) error
 		return txn.BasicTxn.Commit()
 	}
 
-	var publish func()
-	if capture.hasPostTracked {
-		publish = func() { c.publishTracked(capture.postTracked) }
-	}
-
 	var release func()
 	if capture.changesCompilation {
 		c.gate.Lock()
@@ -113,15 +109,77 @@ func (c *viewCaptureCoordinator) commit(txn *Txn, capture captureSnapshot) error
 		c.gate.RLock()
 		release = c.gate.RUnlock
 	}
-
-	txn.capture.prepareCompletion(release, publish)
+	txn.capture.prepareCompletion(release, nil)
 	defer txn.capture.complete(false)
 
-	tracked := c.trackedCollections()
-	if len(capture.postTracked) > 0 && tracked == nil {
-		tracked = make(map[uint32]struct{}, len(capture.postTracked))
+	ctx := InitContext(context.Background(), txn)
+	postTracked := cloneTrackedSet(capture.postTracked)
+	invalidations := append([]capturedViewInvalidation(nil), capture.viewInvalidations...)
+	if capture.changesCompilation {
+		baseGeneration, currentGeneration, ok := txn.db.viewCatalog.generationForTxn(txn.ID())
+		if !ok || baseGeneration != currentGeneration {
+			return fmt.Errorf(
+				"%w: stale view catalog generation for transaction %d: base %d, current %d",
+				corekv.ErrTxnConflict,
+				txn.ID(),
+				baseGeneration,
+				currentGeneration,
+			)
+		}
+		nextCatalog, err := txn.db.compileViewCatalog(ctx)
+		if err != nil {
+			return err
+		}
+		nextCatalog.Generation = currentGeneration + 1
+		publishCatalog, err := txn.db.viewCatalog.preparePublish(nextCatalog)
+		if err != nil {
+			return err
+		}
+		if !capture.hasPostTracked {
+			postTracked = cloneTrackedSet(nextCatalog.Tracked)
+		}
+
+		oldFingerprints := txn.db.viewCatalog.fingerprints()
+		changedViewShortIDs := make([]uint32, 0, len(oldFingerprints))
+		for viewShortID, oldFingerprint := range oldFingerprints {
+			next, exists := nextCatalog.Entries[viewShortID]
+			if !exists || next.Fingerprint != oldFingerprint {
+				changedViewShortIDs = append(changedViewShortIDs, viewShortID)
+			}
+		}
+		sort.Slice(changedViewShortIDs, func(i, j int) bool {
+			return changedViewShortIDs[i] < changedViewShortIDs[j]
+		})
+		timestamp := time.Now().UnixMilli()
+		for _, viewShortID := range changedViewShortIDs {
+			controlID, err := newViewControlID()
+			if err != nil {
+				return err
+			}
+			invalidations = append(invalidations, capturedViewInvalidation{
+				subjectShortID: viewShortID,
+				controlID:      controlID,
+				invalidation: views.Invalidation{
+					Reason:    views.InvalidationReasonDefinition,
+					Timestamp: timestamp,
+					Phase:     views.InvalidationPhaseReady,
+				},
+			})
+		}
+
+		publishedTracked := cloneTrackedSet(postTracked)
+		txn.capture.prepareCompletion(release, func() {
+			publishCatalog()
+			c.publishTracked(publishedTracked)
+			txn.db.signalViewWorker()
+		})
 	}
-	for collectionShortID := range capture.postTracked {
+
+	tracked := c.trackedCollections()
+	if tracked == nil {
+		tracked = make(map[uint32]struct{}, len(postTracked))
+	}
+	for collectionShortID := range postTracked {
 		tracked[collectionShortID] = struct{}{}
 	}
 
@@ -135,7 +193,6 @@ func (c *viewCaptureCoordinator) commit(txn *Txn, capture captureSnapshot) error
 		return fmt.Errorf("view dirty capture group exceeds uint32 size")
 	}
 
-	ctx := context.Background()
 	if len(documents) != 0 {
 		captureGroupID, err := newViewControlID()
 		if err != nil {
@@ -165,7 +222,7 @@ func (c *viewCaptureCoordinator) commit(txn *Txn, capture captureSnapshot) error
 		}
 	}
 
-	for _, invalidation := range capture.viewInvalidations {
+	for _, invalidation := range invalidations {
 		value, err := views.EncodeInvalidation(invalidation.invalidation)
 		if err != nil {
 			return err

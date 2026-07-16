@@ -78,7 +78,7 @@ func TestDrainStepRealStoresConvergeAddUpdateFilterReplayDelete(t *testing.T) {
 		harness.drainToQuiescence(request)
 		assertEngineStoreState(t, harness, engineStoreState{
 			traces: map[string][]byte{string(traceKey): mustEncodeTrace(t, engineStoreTrace("doc-1", 20, "first"))},
-			rows:   map[string][]byte{string(rowKey): mustEncodeRow(t, engineStoreRow(1, "first"))},
+			rows:   map[string][]byte{string(rowKey): mustEncodeRow(t, engineStoreRow(1, "doc-1", "first"))},
 		})
 
 		harness.source[ref] = engineStoreDocument("doc-1", 20, "second", "ignored-1")
@@ -86,7 +86,7 @@ func TestDrainStepRealStoresConvergeAddUpdateFilterReplayDelete(t *testing.T) {
 		harness.drainToQuiescence(request)
 		selectedState := engineStoreState{
 			traces: map[string][]byte{string(traceKey): mustEncodeTrace(t, engineStoreTrace("doc-1", 20, "second"))},
-			rows:   map[string][]byte{string(rowKey): mustEncodeRow(t, engineStoreRow(1, "second"))},
+			rows:   map[string][]byte{string(rowKey): mustEncodeRow(t, engineStoreRow(1, "doc-1", "second"))},
 		}
 		assertEngineStoreState(t, harness, selectedState)
 
@@ -111,7 +111,7 @@ func TestDrainStepRealStoresConvergeAddUpdateFilterReplayDelete(t *testing.T) {
 		harness.drainToQuiescence(request)
 		assertEngineStoreState(t, harness, engineStoreState{
 			traces: map[string][]byte{string(traceKey): mustEncodeTrace(t, engineStoreTrace("doc-1", 30, "third"))},
-			rows:   map[string][]byte{string(rowKey): mustEncodeRow(t, engineStoreRow(1, "third"))},
+			rows:   map[string][]byte{string(rowKey): mustEncodeRow(t, engineStoreRow(1, "doc-1", "third"))},
 		})
 
 		delete(harness.source, ref)
@@ -183,13 +183,42 @@ func TestDrainStepRealStoresHardBudgetCrashResume(t *testing.T) {
 				string(secondTraceKey): mustEncodeTrace(t, engineStoreTrace("doc-2", 30, "two")),
 			},
 			rows: map[string][]byte{
-				string(firstRowKey):  mustEncodeRow(t, engineStoreRow(1, "one")),
-				string(secondRowKey): mustEncodeRow(t, engineStoreRow(2, "two")),
+				string(firstRowKey):  mustEncodeRow(t, engineStoreRow(1, "doc-1", "one")),
+				string(secondRowKey): mustEncodeRow(t, engineStoreRow(2, "doc-2", "two")),
 			},
 		})
 		require.Greater(t, harness.committedBatches, 3)
 		require.Equal(t, harness.committedBatches, harness.writesAfterClose,
 			"every crash-resume batch must use a reconstructed snapshot closed before commit")
+	})
+}
+
+func TestDrainStepRealStoresCommitLifecycleAccountingWithEffects(t *testing.T) {
+	forEachEngineStore(t, func(t *testing.T, harness *engineStoreHarness) {
+		runnable := engineStoreFilteredPlan(t, 10)
+		state := engineViewState(runnable, 0, 0)
+		encodedState, err := EncodeViewState(state)
+		require.NoError(t, err)
+		stateKey := keys.NewViewStateKey(runnable.ViewShortID).Bytes()
+		harness.apply(StepResult{Mutations: []Mutation{{Key: stateKey, Value: encodedState}}})
+		runnable.State = &state
+		harness.source[engineDocRef{collection: 7, document: 1}] =
+			engineStoreDocument("doc-1", 20, "Ada", "ignored")
+		harness.seedDirty(1, 0, engineStoreDirty(1, 1, 1, "doc-1"))
+
+		result, committed := harness.drainOnce(StepRequest{Plans: []RunnablePlan{runnable}})
+		require.True(t, committed)
+		require.True(t, engineHasPut(result, stateKey))
+		require.True(t, engineHasPut(
+			result,
+			keys.NewViewTraceKey(10, 1, []byte(rootBaseTraceID), []byte("doc-1"), 1).Bytes(),
+		))
+		require.True(t, engineHasPut(result, keys.NewViewRowKey(10, 1, []byte("doc-1")).Bytes()))
+		stored := harness.readPrefix(stateKey)
+		updated, err := DecodeViewState(stored[string(stateKey)])
+		require.NoError(t, err)
+		require.Equal(t, uint64(1), updated.StepCount)
+		require.Zero(t, updated.EvaluationErrors)
 	})
 }
 
@@ -425,11 +454,11 @@ func engineStoreTrace(docID string, age int64, name string) TraceRecord {
 	}
 }
 
-func engineStoreRow(docShortID uint64, name string) RowOutcome {
+func engineStoreRow(docShortID uint64, docID, name string) RowOutcome {
 	return RowOutcome{
 		DocShortID: docShortID,
 		Row: &core.Doc{
-			Fields:              core.DocFields{nil, name},
+			Fields:              core.DocFields{docID, name},
 			CollectionVersionID: "view-v1",
 		},
 	}

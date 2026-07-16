@@ -173,6 +173,22 @@ func DecodeRowOutcome(data []byte) (RowOutcome, error) {
 	return result, nil
 }
 
+// DecodeRowOutcomeStrict decodes an outcome and rejects noncanonical encodings.
+func DecodeRowOutcomeStrict(data []byte) (RowOutcome, error) {
+	outcome, err := DecodeRowOutcome(data)
+	if err != nil {
+		return RowOutcome{}, err
+	}
+	canonical, err := EncodeRowOutcome(outcome)
+	if err != nil {
+		return RowOutcome{}, err
+	}
+	if !bytes.Equal(data, canonical) {
+		return RowOutcome{}, fmt.Errorf("row outcome is not canonically encoded")
+	}
+	return outcome, nil
+}
+
 // EncodeDirtyEntry encodes a dirty entry as one version byte followed by canonical CBOR.
 func EncodeDirtyEntry(entry DirtyEntry) ([]byte, error) {
 	em, err := client.CborEncodingOptions().EncMode()

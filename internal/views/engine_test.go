@@ -22,6 +22,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/sourcenetwork/defradb/client"
+	"github.com/sourcenetwork/defradb/client/request"
 	"github.com/sourcenetwork/defradb/internal/core"
 	"github.com/sourcenetwork/defradb/internal/dataflow"
 	"github.com/sourcenetwork/defradb/internal/keys"
@@ -313,6 +314,9 @@ func TestDrainStepRejectsMismatchedTraceDocumentIdentity(t *testing.T) {
 
 	result, err := DrainStep(context.Background(), StepRequest{Reader: reader, Plans: []RunnablePlan{runnable}})
 	require.ErrorIs(t, err, ErrCorruptViewState)
+	var attributed *ViewStepError
+	require.ErrorAs(t, err, &attributed)
+	require.Equal(t, runnable.ViewShortID, attributed.ViewShortID)
 	require.Empty(t, result.Mutations)
 	require.Zero(t, result.CompletedEntries)
 	require.Equal(t, traceValue, reader.values[string(traceKey)])
@@ -622,6 +626,55 @@ func TestDrainStepRowWorkPresenceCoalescesAndAssemblyAcknowledgesAtomically(t *t
 	require.True(t, engineHasPut(result, rowKey), "row put and work delete must share one result")
 }
 
+func TestDrainStepModesSeparateTransitionsAndRows(t *testing.T) {
+	reader := newEngineMemoryReader()
+	first := engineRunnablePlan(t, 10)
+	second := engineRunnablePlan(t, 20)
+	reader.docs[engineDocRef{collection: 7, document: 1}] = engineDocument("doc-1", "Ada", "ignored")
+	enginePutSingleDirty(t, reader, 1, 1, "doc-1")
+	transitions := StepRequest{
+		Reader: reader,
+		Mode:   StepModeTransitionsOnly,
+		Plans:  []RunnablePlan{second, first},
+	}
+	firstWorkKey := keys.NewViewWorkKey(10, 1, keys.ViewWorkRow, []byte("doc-1")).Bytes()
+	secondWorkKey := keys.NewViewWorkKey(20, 1, keys.ViewWorkRow, []byte("doc-1")).Bytes()
+
+	transitionResult, err := DrainStep(context.Background(), transitions)
+	require.NoError(t, err)
+	require.True(t, engineHasPut(transitionResult, firstWorkKey))
+	require.True(t, engineHasPut(transitionResult, secondWorkKey))
+	require.Empty(t, engineKeysWithPrefixResult(transitionResult, keys.NewViewRowPrefix().Bytes()))
+	reader.apply(transitionResult)
+
+	cleanupResult, err := DrainStep(context.Background(), transitions)
+	require.NoError(t, err)
+	require.True(t, engineMutationDeletes(cleanupResult, keys.NewViewDirtyKey(1, 0).Bytes()))
+	require.Empty(t, engineKeysWithPrefixResult(cleanupResult, keys.NewViewRowPrefix().Bytes()))
+	reader.apply(cleanupResult)
+	require.Empty(t, engineKeysWithPrefix(reader, keys.NewViewDirtyPrefix().Bytes()))
+	require.Empty(t, engineKeysWithPrefix(reader, keys.NewViewRowPrefix().Bytes()))
+
+	reader.docs[engineDocRef{collection: 7, document: 2}] = engineDocument("doc-2", "Grace", "ignored")
+	enginePutSingleDirty(t, reader, 2, 2, "doc-2")
+	newerDirtyKey := keys.NewViewDirtyKey(2, 0).Bytes()
+	rowResult, err := DrainStep(context.Background(), StepRequest{
+		Reader: reader,
+		Mode:   StepModeRowsOnly,
+		Plans:  []RunnablePlan{first},
+	})
+	require.NoError(t, err)
+	require.True(t, engineMutationDeletes(rowResult, firstWorkKey))
+	require.False(t, engineMutationDeletes(rowResult, secondWorkKey))
+	require.False(t, engineMutationDeletes(rowResult, newerDirtyKey))
+	require.True(t, engineHasPut(rowResult, keys.NewViewRowKey(10, 1, []byte("doc-1")).Bytes()))
+	require.False(t, engineHasPut(rowResult, keys.NewViewRowKey(20, 1, []byte("doc-1")).Bytes()))
+	reader.apply(rowResult)
+	require.Contains(t, reader.values, string(newerDirtyKey))
+	require.Contains(t, reader.values, string(secondWorkKey))
+	engineRequireRowName(t, reader, first, "doc-1", "Ada")
+}
+
 func TestDrainStepContextCancellationAndSoftDeadline(t *testing.T) {
 	reader := newEngineMemoryReader()
 	runnable := engineRunnablePlan(t, 10)
@@ -693,6 +746,344 @@ func TestDrainStepRestartAfterEveryBatchConverges(t *testing.T) {
 	}
 }
 
+func TestDrainStepLifecycleStateMismatchAndStepCountOnce(t *testing.T) {
+	t.Run("state mismatch", func(t *testing.T) {
+		reader := newEngineMemoryReader()
+		runnable := engineRunnablePlan(t, 10)
+		expected := engineViewState(runnable, 0, 0)
+		stored := expected
+		stored.StepCount = 1
+		enginePutViewState(t, reader, runnable.ViewShortID, stored)
+		runnable.State = &expected
+		enginePutSingleDirty(t, reader, 1, 1, "doc-1")
+
+		result, err := DrainStep(context.Background(), StepRequest{
+			Reader: reader,
+			Plans:  []RunnablePlan{runnable},
+		})
+		require.ErrorIs(t, err, ErrCorruptViewState)
+		require.Empty(t, result.Mutations)
+		require.Zero(t, result.CompletedEntries)
+	})
+
+	t.Run("one proposal increments once", func(t *testing.T) {
+		reader := newEngineMemoryReader()
+		runnable := engineRunnablePlan(t, 10)
+		state := engineViewState(runnable, 0, 0)
+		enginePutViewState(t, reader, runnable.ViewShortID, state)
+		runnable.State = &state
+		reader.docs[engineDocRef{collection: 7, document: 1}] = engineDocument("doc-1", "Ada", "ignored")
+		enginePutSingleDirty(t, reader, 1, 1, "doc-1")
+
+		result, err := DrainStep(context.Background(), StepRequest{
+			Reader: reader,
+			Plans:  []RunnablePlan{runnable},
+		})
+		require.NoError(t, err)
+		require.Greater(t, result.CompletedEntries, 1)
+		reader.apply(result)
+		updated := engineReadViewState(t, reader, runnable.ViewShortID)
+		require.Equal(t, uint64(1), updated.StepCount)
+		require.Zero(t, updated.EvaluationErrors)
+	})
+}
+
+func TestDrainStepLifecycleStateBytesParticipateInUnitFit(t *testing.T) {
+	makeReader := func() *engineMemoryReader {
+		reader := newEngineMemoryReader()
+		reader.docs[engineDocRef{collection: 7, document: 1}] = engineDocument("doc-1", "Ada", "ignored")
+		enginePutSingleDirty(t, reader, 1, 1, "doc-1")
+		return reader
+	}
+
+	phaseFiveReader := makeReader()
+	runnable := engineRunnablePlan(t, 10)
+	phaseFive, err := DrainStep(context.Background(), StepRequest{
+		Reader: phaseFiveReader,
+		Plans:  []RunnablePlan{runnable},
+		Budget: StepBudget{MaxEntries: 1},
+	})
+	require.NoError(t, err)
+
+	lifecycleReader := makeReader()
+	state := engineViewState(runnable, 0, 0)
+	enginePutViewState(t, lifecycleReader, runnable.ViewShortID, state)
+	runnable.State = &state
+	measured, err := DrainStep(context.Background(), StepRequest{
+		Reader: lifecycleReader,
+		Plans:  []RunnablePlan{runnable},
+		Budget: StepBudget{MaxEntries: 1},
+	})
+	require.NoError(t, err)
+	require.Greater(t, measured.MutationBytes, phaseFive.MutationBytes)
+
+	tooSmall, err := DrainStep(context.Background(), StepRequest{
+		Reader: lifecycleReader,
+		Plans:  []RunnablePlan{runnable},
+		Budget: StepBudget{MaxEntries: 1, MaxBytes: phaseFive.MutationBytes},
+	})
+	var oversized *StepUnitTooLargeError
+	require.ErrorAs(t, err, &oversized)
+	require.Equal(t, measured.MutationBytes, oversized.RequiredBytes)
+	require.Empty(t, tooSmall.Mutations)
+	require.Zero(t, tooSmall.CompletedEntries)
+	require.Equal(t, state, engineReadViewState(t, lifecycleReader, runnable.ViewShortID))
+	require.Contains(t, lifecycleReader.values, string(keys.NewViewDirtyKey(1, 0).Bytes()))
+}
+
+func TestDrainStepOrphanCleanupIsExplicitAndBounded(t *testing.T) {
+	reader := newEngineMemoryReader()
+	groupID := [16]byte{4}
+	for ordinal := uint64(0); ordinal < 2; ordinal++ {
+		enginePutDirty(t, reader, 1, ordinal, DirtyEntry{
+			CaptureGroupID: groupID, GroupSize: 2, CollectionShortID: 7,
+			DocShortID: ordinal + 1, DocID: []byte(fmt.Sprintf("doc-%d", ordinal+1)),
+		})
+	}
+
+	defaultResult, err := DrainStep(context.Background(), StepRequest{Reader: reader})
+	require.ErrorIs(t, err, ErrCorruptViewState)
+	require.Empty(t, defaultResult.Mutations)
+	require.Len(t, engineKeysWithPrefix(reader, keys.NewViewDirtyPrefix().Bytes()), 2)
+
+	request := StepRequest{
+		Reader:             reader,
+		AllowOrphanCleanup: true,
+		Budget:             StepBudget{MaxEntries: 1},
+	}
+	first, err := DrainStep(context.Background(), request)
+	require.NoError(t, err)
+	require.Equal(t, 1, first.CompletedEntries)
+	require.True(t, engineMutationDeletes(first, keys.NewViewDirtyKey(1, 1).Bytes()))
+	require.Empty(t, engineKeysWithPrefixResult(first, keys.NewViewRowPrefix().Bytes()))
+	reader.apply(first)
+
+	second, err := DrainStep(context.Background(), request)
+	require.NoError(t, err)
+	require.Equal(t, 1, second.CompletedEntries)
+	require.True(t, engineMutationDeletes(second, keys.NewViewDirtyKey(1, 0).Bytes()))
+	reader.apply(second)
+	require.Empty(t, engineKeysWithPrefix(reader, keys.NewViewDirtyPrefix().Bytes()))
+	require.Empty(t, engineKeysWithPrefix(reader, keys.NewViewWorkPrefix().Bytes()))
+}
+
+func TestDrainStepRejectsSameSequenceExtraOrdinalWithBoundedDiscovery(t *testing.T) {
+	reader := newEngineTrackingReader()
+	runnable := engineRunnablePlan(t, 10)
+	for ordinal := uint64(0); ordinal < 100; ordinal++ {
+		enginePutDirty(t, reader.engineMemoryReader, 1, ordinal, DirtyEntry{
+			CaptureGroupID: [16]byte{1}, GroupSize: 1, CollectionShortID: 7,
+			DocShortID: ordinal + 1, DocID: []byte(fmt.Sprintf("doc-%d", ordinal+1)),
+		})
+	}
+
+	result, err := DrainStep(context.Background(), StepRequest{
+		Reader: reader,
+		Plans:  []RunnablePlan{runnable},
+	})
+	require.ErrorIs(t, err, ErrCorruptViewState)
+	require.Empty(t, result.Mutations)
+	require.Equal(t, 3, reader.nextCalls[string(keys.NewViewDirtyPrefix().Bytes())])
+}
+
+func TestDrainStepCleanupOwnerSurvivesEpochAdvance(t *testing.T) {
+	reader := newEngineMemoryReader()
+	runnable := engineRunnablePlan(t, 10)
+	runnable.Epoch = 2
+	state := engineViewState(runnable, 0, 0)
+	state.AbandonedThrough = 1
+	enginePutViewState(t, reader, runnable.ViewShortID, state)
+	runnable.State = &state
+	groupID := [16]byte{5}
+	enginePutDirty(t, reader, 1, 0, DirtyEntry{
+		CaptureGroupID: groupID, GroupSize: 1, CollectionShortID: 7,
+		DocShortID: 1, DocID: []byte("doc-1"),
+	})
+	oldEpoch := runnable
+	oldEpoch.Epoch = 1
+	work, err := EncodeGroupWork(GroupWork{
+		Sequence: 1, CaptureGroupID: groupID, GroupSize: 1, Phase: GroupWorkCleanup,
+	})
+	require.NoError(t, err)
+	oldWorkKey := groupWorkKey(oldEpoch, groupID)
+	reader.values[string(oldWorkKey)] = work
+
+	result, err := DrainStep(context.Background(), StepRequest{
+		Reader: reader,
+		Plans:  []RunnablePlan{runnable},
+	})
+	require.NoError(t, err)
+	require.True(t, engineMutationDeletes(result, keys.NewViewDirtyKey(1, 0).Bytes()))
+	require.True(t, engineMutationDeletes(result, oldWorkKey))
+	reader.apply(result)
+	require.Equal(t, uint64(1), engineReadViewState(t, reader, runnable.ViewShortID).StepCount)
+}
+func TestDrainStepCleanupOwnerSurvivesMissingPlan(t *testing.T) {
+	reader := newEngineMemoryReader()
+	owner := engineRunnablePlan(t, 10)
+	groupID := [16]byte{6}
+	enginePutDirty(t, reader, 1, 0, DirtyEntry{
+		CaptureGroupID: groupID, GroupSize: 1, CollectionShortID: 7,
+		DocShortID: 1, DocID: []byte("doc-1"),
+	})
+	work, err := EncodeGroupWork(GroupWork{
+		Sequence: 1, CaptureGroupID: groupID, GroupSize: 1, Phase: GroupWorkCleanup,
+	})
+	require.NoError(t, err)
+	workKey := groupWorkKey(owner, groupID)
+	reader.values[string(workKey)] = work
+
+	cleanupOwner := owner
+	cleanupOwner.Plan = nil
+	result, err := DrainStep(context.Background(), StepRequest{
+		Reader: reader, Mode: StepModeTransitionsOnly, AllowOrphanCleanup: true,
+		CleanupPlans: []RunnablePlan{cleanupOwner},
+	})
+	require.NoError(t, err)
+	require.True(t, engineMutationDeletes(result, keys.NewViewDirtyKey(1, 0).Bytes()))
+	require.True(t, engineMutationDeletes(result, workKey))
+}
+func TestDrainStepCleanupDiscardsAbandonedIncompleteIngest(t *testing.T) {
+	reader := newEngineMemoryReader()
+	owner := engineRunnablePlan(t, 10)
+	abandoned := engineRunnablePlan(t, 20)
+	groupID := [16]byte{7}
+	enginePutDirty(t, reader, 1, 0, DirtyEntry{
+		CaptureGroupID: groupID, GroupSize: 1, CollectionShortID: 7,
+		DocShortID: 1, DocID: []byte("doc-1"),
+	})
+	ownerValue, err := EncodeGroupWork(GroupWork{
+		Sequence: 1, CaptureGroupID: groupID, GroupSize: 1, Phase: GroupWorkCleanup,
+	})
+	require.NoError(t, err)
+	ownerKey := groupWorkKey(owner, groupID)
+	reader.values[string(ownerKey)] = ownerValue
+	abandonedValue, err := EncodeGroupWork(GroupWork{
+		Sequence: 1, CaptureGroupID: groupID, GroupSize: 1, Phase: GroupWorkIngest,
+	})
+	require.NoError(t, err)
+	abandonedKey := groupWorkKey(abandoned, groupID)
+	reader.values[string(abandonedKey)] = abandonedValue
+
+	abandonedCleanup := abandoned
+	abandonedCleanup.Plan = nil
+	result, err := DrainStep(context.Background(), StepRequest{
+		Reader: reader, Mode: StepModeTransitionsOnly, Plans: []RunnablePlan{owner},
+		CleanupPlans: []RunnablePlan{abandonedCleanup},
+	})
+	require.NoError(t, err)
+	require.True(t, engineMutationDeletes(result, keys.NewViewDirtyKey(1, 0).Bytes()))
+	require.True(t, engineMutationDeletes(result, ownerKey))
+	require.True(t, engineMutationDeletes(result, abandonedKey))
+}
+func TestDrainStepCleanupAttributesIncompleteCursorToOffendingView(t *testing.T) {
+	reader := newEngineMemoryReader()
+	owner := engineRunnablePlan(t, 10)
+	offender := engineRunnablePlan(t, 20)
+	groupID := [16]byte{8}
+	enginePutDirty(t, reader, 1, 0, DirtyEntry{
+		CaptureGroupID: groupID, GroupSize: 1, CollectionShortID: 7,
+		DocShortID: 1, DocID: []byte("doc-1"),
+	})
+	ownerValue, err := EncodeGroupWork(GroupWork{
+		Sequence: 1, CaptureGroupID: groupID, GroupSize: 1, Phase: GroupWorkCleanup,
+	})
+	require.NoError(t, err)
+	reader.values[string(groupWorkKey(owner, groupID))] = ownerValue
+	offenderValue, err := EncodeGroupWork(GroupWork{
+		Sequence: 1, CaptureGroupID: groupID, GroupSize: 1, Phase: GroupWorkIngest,
+	})
+	require.NoError(t, err)
+	reader.values[string(groupWorkKey(offender, groupID))] = offenderValue
+
+	result, err := DrainStep(context.Background(), StepRequest{
+		Reader: reader, Mode: StepModeTransitionsOnly, Plans: []RunnablePlan{owner, offender},
+	})
+	var attributed *ViewStepError
+	require.ErrorAs(t, err, &attributed)
+	require.Equal(t, offender.ViewShortID, attributed.ViewShortID)
+	require.ErrorIs(t, err, ErrCorruptViewState)
+	require.Empty(t, result.Mutations)
+}
+
+func TestDrainStepEvaluationErrorAccounting(t *testing.T) {
+	t.Run("row to error and error to row", func(t *testing.T) {
+		reader := newEngineMemoryReader()
+		runnable := engineRunnablePlan(t, 10)
+		state := engineViewState(runnable, 0, 0)
+		enginePutViewState(t, reader, runnable.ViewShortID, state)
+		runnable.State = &state
+		enginePutTraceRecord(t, reader, runnable, 1, "doc-1")
+		rowKey := keys.NewViewRowKey(10, 1, []byte("doc-1")).Bytes()
+		rowValue, err := EncodeRowOutcome(engineStoreRow(1, "doc-1", "old"))
+		require.NoError(t, err)
+		reader.values[string(rowKey)] = rowValue
+		enginePutRowWork(reader, runnable, "doc-1")
+		engineSetFilterError(runnable)
+
+		toError, err := DrainStep(context.Background(), StepRequest{
+			Reader: reader, Mode: StepModeRowsOnly, Plans: []RunnablePlan{runnable},
+		})
+		require.NoError(t, err)
+		reader.apply(toError)
+		updated := engineReadViewState(t, reader, runnable.ViewShortID)
+		require.Equal(t, uint64(1), updated.StepCount)
+		require.Equal(t, uint64(1), updated.EvaluationErrors)
+		outcome, err := DecodeRowOutcomeStrict(reader.values[string(rowKey)])
+		require.NoError(t, err)
+		require.NotNil(t, outcome.EvaluationError)
+
+		runnable.State = &updated
+		role := runnable.Plan.Roles[rootSourceID]
+		role.matcher = nil
+		runnable.Plan.Roles[rootSourceID] = role
+		enginePutRowWork(reader, runnable, "doc-1")
+		toRow, err := DrainStep(context.Background(), StepRequest{
+			Reader: reader, Mode: StepModeRowsOnly, Plans: []RunnablePlan{runnable},
+		})
+		require.NoError(t, err)
+		reader.apply(toRow)
+		updated = engineReadViewState(t, reader, runnable.ViewShortID)
+		require.Equal(t, uint64(2), updated.StepCount)
+		require.Zero(t, updated.EvaluationErrors)
+	})
+
+	t.Run("error to absent and underflow", func(t *testing.T) {
+		makeReader := func(errorCount uint64) (*engineMemoryReader, RunnablePlan) {
+			reader := newEngineMemoryReader()
+			runnable := engineRunnablePlan(t, 10)
+			state := engineViewState(runnable, errorCount, 0)
+			enginePutViewState(t, reader, runnable.ViewShortID, state)
+			runnable.State = &state
+			outcome := RowOutcome{
+				DocShortID:      1,
+				EvaluationError: &EvaluationError{Code: "test", Path: []string{"root"}},
+			}
+			encoded, err := EncodeRowOutcome(outcome)
+			require.NoError(t, err)
+			reader.values[string(keys.NewViewRowKey(10, 1, []byte("doc-1")).Bytes())] = encoded
+			enginePutRowWork(reader, runnable, "doc-1")
+			return reader, runnable
+		}
+
+		reader, runnable := makeReader(1)
+		result, err := DrainStep(context.Background(), StepRequest{
+			Reader: reader, Mode: StepModeRowsOnly, Plans: []RunnablePlan{runnable},
+		})
+		require.NoError(t, err)
+		reader.apply(result)
+		require.Zero(t, engineReadViewState(t, reader, runnable.ViewShortID).EvaluationErrors)
+
+		underflowReader, underflowRunnable := makeReader(0)
+		underflow, err := DrainStep(context.Background(), StepRequest{
+			Reader: underflowReader, Mode: StepModeRowsOnly, Plans: []RunnablePlan{underflowRunnable},
+		})
+		require.ErrorIs(t, err, ErrCorruptViewState)
+		require.Empty(t, underflow.Mutations)
+		require.Zero(t, underflow.CompletedEntries)
+	})
+}
+
 func engineRunnablePlan(t *testing.T, viewShortID uint32) RunnablePlan {
 	t.Helper()
 	source := compilerSource()
@@ -700,6 +1091,75 @@ func engineRunnablePlan(t *testing.T, viewShortID uint32) RunnablePlan {
 	require.NoError(t, err)
 	require.NoError(t, plan.BindSourceShortIDs(map[string]uint32{source.CollectionID: 7}))
 	return RunnablePlan{ViewShortID: viewShortID, Epoch: 1, Plan: plan}
+}
+
+func engineViewState(runnable RunnablePlan, evaluationErrors, stepCount uint64) ViewState {
+	return ViewState{
+		Version:          ViewStateVersion,
+		Lifecycle:        ViewLifecycleBuilding,
+		Fingerprint:      runnable.Plan.Fingerprint,
+		BuildEpoch:       runnable.Epoch,
+		ScanCursors:      map[string][]byte{"7": nil},
+		EvaluationErrors: evaluationErrors,
+		StepCount:        stepCount,
+	}
+}
+
+func enginePutViewState(t *testing.T, reader *engineMemoryReader, viewShortID uint32, state ViewState) {
+	t.Helper()
+	encoded, err := EncodeViewState(state)
+	require.NoError(t, err)
+	reader.values[string(keys.NewViewStateKey(viewShortID).Bytes())] = encoded
+}
+
+func engineReadViewState(t *testing.T, reader *engineMemoryReader, viewShortID uint32) ViewState {
+	t.Helper()
+	value, found := reader.values[string(keys.NewViewStateKey(viewShortID).Bytes())]
+	require.True(t, found)
+	state, err := DecodeViewState(value)
+	require.NoError(t, err)
+	return state
+}
+
+func enginePutTraceRecord(
+	t *testing.T,
+	reader *engineMemoryReader,
+	runnable RunnablePlan,
+	docShortID uint64,
+	docID string,
+) {
+	t.Helper()
+	record, err := EncodeTraceRecord(TraceRecord{
+		DocID: []byte(docID),
+		Row:   engineDocument(docID, "Ada", "ignored"),
+	})
+	require.NoError(t, err)
+	key := keys.NewViewTraceKey(
+		runnable.ViewShortID,
+		runnable.Epoch,
+		[]byte(rootBaseTraceID),
+		[]byte(docID),
+		docShortID,
+	).Bytes()
+	reader.values[string(key)] = record
+}
+
+func enginePutRowWork(reader *engineMemoryReader, runnable RunnablePlan, rowKey string) {
+	key := keys.NewViewWorkKey(
+		runnable.ViewShortID,
+		runnable.Epoch,
+		keys.ViewWorkRow,
+		[]byte(rowKey),
+	).Bytes()
+	reader.values[string(key)] = []byte{}
+}
+
+func engineSetFilterError(runnable RunnablePlan) {
+	role := runnable.Plan.Roles[rootSourceID]
+	role.matcher = compileRequestFilter(request.Filter{Conditions: map[string]any{
+		"unknown": map[string]any{"_eq": "value"},
+	}}, nil, nil)
+	runnable.Plan.Roles[rootSourceID] = role
 }
 
 func engineDocument(docID, name, untouched string) core.Doc {
@@ -753,6 +1213,7 @@ func engineRequireRowName(
 	require.NoError(t, err)
 	require.NotNil(t, outcome.Row)
 	require.Equal(t, expected, outcome.Row.Fields[1])
+	require.Equal(t, docID, outcome.Row.Fields[core.DocIDFieldIndex])
 }
 
 func engineDecodeGroupWork(
@@ -785,6 +1246,16 @@ func engineHasPut(result StepResult, key []byte) bool {
 		}
 	}
 	return false
+}
+
+func engineKeysWithPrefixResult(result StepResult, prefix []byte) []string {
+	var keys []string
+	for _, mutation := range result.Mutations {
+		if bytes.HasPrefix(mutation.Key, prefix) {
+			keys = append(keys, string(mutation.Key))
+		}
+	}
+	return keys
 }
 
 func engineKeysWithPrefix(reader *engineMemoryReader, prefix []byte) []string {

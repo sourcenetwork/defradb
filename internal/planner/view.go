@@ -34,20 +34,24 @@ func (p *Planner) View(query *mapper.Select, col client.Collection) (planNode, e
 	var source planNode
 	if col.Version().IsMaterialized && !col.Version().IsIncremental {
 		source = p.newCachedViewFetcher(col.Version(), query.DocumentMapping)
+	} else if col.Version().IsIncremental {
+		incremental, serve, err := p.newIncrementalViewFetcher(col.Version())
+		if err != nil {
+			return nil, err
+		}
+		if serve {
+			source = incremental
+		} else {
+			source, err = p.newDirectViewSource(query, col)
+			if err != nil {
+				return nil, err
+			}
+		}
 	} else {
-		viewQuery := col.Version().Query.Value().Query
-		m, err := mapper.ToSelect(p.ctx, p.db, p.collectionRepository, mapper.ObjectSelection, &viewQuery)
+		var err error
+		source, err = p.newDirectViewSource(query, col)
 		if err != nil {
 			return nil, err
-		}
-
-		source, err = p.Select(m)
-		if err != nil {
-			return nil, err
-		}
-
-		if col.Version().Query.Value().Transform.HasValue() {
-			source = p.Lens(source, query.DocumentMapping, col)
 		}
 	}
 
@@ -59,6 +63,24 @@ func (p *Planner) View(query *mapper.Select, col client.Collection) (planNode, e
 	}
 
 	return viewNode, nil
+}
+
+func (p *Planner) newDirectViewSource(query *mapper.Select, col client.Collection) (planNode, error) {
+	viewQuery := col.Version().Query.Value().Query
+	m, err := mapper.ToSelect(p.ctx, p.db, p.collectionRepository, mapper.ObjectSelection, &viewQuery)
+	if err != nil {
+		return nil, err
+	}
+
+	source, err := p.Select(m)
+	if err != nil {
+		return nil, err
+	}
+
+	if col.Version().Query.Value().Transform.HasValue() {
+		source = p.Lens(source, query.DocumentMapping, col)
+	}
+	return source, nil
 }
 
 func (n *viewNode) Init() error {

@@ -262,6 +262,7 @@ func TestCollectionTruncateCrashLeavesDeletingInvalidation(t *testing.T) {
 	ctx := context.Background()
 	db, err := newBadgerDB(ctx)
 	require.NoError(t, err)
+	db.viewWorker.stop()
 	defer db.Close()
 
 	_, err = db.AddCollection(ctx, userDocIDTestSchema)
@@ -305,6 +306,7 @@ func TestCollectionTruncateRetryCreatesNewInvalidation(t *testing.T) {
 	ctx := context.Background()
 	db, err := newBadgerDB(ctx)
 	require.NoError(t, err)
+	db.viewWorker.stop()
 	defer db.Close()
 
 	_, err = db.AddCollection(ctx, userDocIDTestSchema)

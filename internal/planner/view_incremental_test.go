@@ -1,0 +1,352 @@
+// Copyright 2026 Democratized Data Foundation
+//
+// Use of this software is governed by the Business Source License
+// included in the file licenses/BSL.txt.
+//
+// As of the Change Date specified in that file, in accordance with
+// the Business Source License, use of this software will be governed
+// by the Apache License, Version 2.0, included in the file
+// licenses/APL.txt.
+
+package planner
+
+import (
+	"context"
+	"errors"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/sourcenetwork/corekv/memory"
+	"github.com/sourcenetwork/defradb/client"
+	"github.com/sourcenetwork/defradb/client/request"
+	"github.com/sourcenetwork/defradb/internal/connor"
+	"github.com/sourcenetwork/defradb/internal/core"
+	"github.com/sourcenetwork/defradb/internal/datastore"
+	"github.com/sourcenetwork/defradb/internal/db/lock"
+	"github.com/sourcenetwork/defradb/internal/keys"
+	"github.com/sourcenetwork/defradb/internal/planner/mapper"
+	"github.com/sourcenetwork/defradb/internal/views"
+	"github.com/sourcenetwork/immutable"
+)
+
+const (
+	incrementalPlannerCollectionID = "view-collection-id"
+	incrementalPlannerViewShortID  = uint32(7)
+	incrementalPlannerEpoch        = uint64(3)
+)
+
+type incrementalPlannerProvider struct {
+	client.TxnStore
+	epoch       uint64
+	serve       bool
+	err         error
+	calls       int
+	viewShortID uint32
+}
+
+func (p *incrementalPlannerProvider) IncrementalViewRead(
+	_ context.Context,
+	viewShortID uint32,
+) (uint64, bool, error) {
+	p.calls++
+	p.viewShortID = viewShortID
+	return p.epoch, p.serve, p.err
+}
+
+type incrementalPlannerCollection struct {
+	client.Collection
+	version client.CollectionVersion
+}
+
+func (c incrementalPlannerCollection) Version() client.CollectionVersion {
+	return c.version
+}
+
+func incrementalPlannerHarness(t *testing.T, store client.TxnStore) (*Planner, datastore.Txn) {
+	t.Helper()
+	ctx := context.Background()
+	txn := datastore.NewTxnFrom(memory.NewDatastore(ctx), lock.NewLockSet(), 1, false, immutable.None[int]())
+	t.Cleanup(txn.Discard)
+	ctx = datastore.CtxSetTxn(ctx, txn)
+	require.NoError(t, txn.Systemstore().Set(
+		ctx,
+		keys.NewCollectionID(incrementalPlannerCollectionID).Bytes(),
+		[]byte("7"),
+	))
+	return &Planner{ctx: ctx, db: store}, txn
+}
+
+func incrementalPlannerDefinition() client.CollectionVersion {
+	return client.CollectionVersion{
+		CollectionID:   incrementalPlannerCollectionID,
+		VersionID:      "view-version-id",
+		IsMaterialized: true,
+		IsIncremental:  true,
+		Fields: []client.CollectionFieldDescription{
+			{Name: request.DocIDFieldName, Kind: client.FieldKind_DocID},
+			{Name: "title", Kind: client.FieldKind_NILLABLE_STRING},
+			{Name: "score", Kind: client.FieldKind_NILLABLE_INT},
+		},
+	}
+}
+
+func incrementalPlannerOutcome(t *testing.T, docShortID uint64, title string, score int64) []byte {
+	t.Helper()
+	row := core.Doc{
+		Fields:              core.DocFields{nil, title, score},
+		CollectionVersionID: "view-version-id",
+	}
+	value, err := views.EncodeRowOutcome(views.RowOutcome{DocShortID: docShortID, Row: &row})
+	require.NoError(t, err)
+	return value
+}
+
+func putIncrementalPlannerRow(
+	t *testing.T,
+	planner *Planner,
+	txn datastore.Txn,
+	docID string,
+	docShortID uint64,
+	title string,
+	score int64,
+) {
+	t.Helper()
+	require.NoError(t, txn.Systemstore().Set(
+		planner.ctx,
+		keys.NewViewRowKey(incrementalPlannerViewShortID, incrementalPlannerEpoch, []byte(docID)).Bytes(),
+		incrementalPlannerOutcome(t, docShortID, title, score),
+	))
+}
+
+func TestIncrementalViewProviderFallbackAndError(t *testing.T) {
+	definition := incrementalPlannerDefinition()
+
+	t.Run("provider absent falls back", func(t *testing.T) {
+		planner, _ := incrementalPlannerHarness(t, nil)
+		fetcher, serve, err := planner.newIncrementalViewFetcher(definition)
+		require.NoError(t, err)
+		require.False(t, serve)
+		require.Nil(t, fetcher)
+	})
+
+	t.Run("provider declines falls back", func(t *testing.T) {
+		provider := &incrementalPlannerProvider{epoch: incrementalPlannerEpoch, serve: false}
+		planner, _ := incrementalPlannerHarness(t, provider)
+		fetcher, serve, err := planner.newIncrementalViewFetcher(definition)
+		require.NoError(t, err)
+		require.False(t, serve)
+		require.Nil(t, fetcher)
+		require.Equal(t, 1, provider.calls)
+		require.Equal(t, incrementalPlannerViewShortID, provider.viewShortID)
+	})
+
+	t.Run("provider errors fail the query", func(t *testing.T) {
+		providerErr := errors.New("view is dropping")
+		provider := &incrementalPlannerProvider{err: providerErr}
+		planner, _ := incrementalPlannerHarness(t, provider)
+		mapping := core.NewDocumentMapping()
+		node, err := planner.View(
+			&mapper.Select{DocumentMapping: mapping},
+			incrementalPlannerCollection{version: definition},
+		)
+		require.ErrorIs(t, err, providerErr)
+		require.Nil(t, node)
+	})
+}
+
+func TestIncrementalViewFetcherBuffersOrdersAndLeavesCallerOperationsAboveRows(t *testing.T) {
+	provider := &incrementalPlannerProvider{epoch: incrementalPlannerEpoch, serve: true}
+	planner, txn := incrementalPlannerHarness(t, provider)
+	definition := incrementalPlannerDefinition()
+	requestMapping := core.NewDocumentMapping()
+	requestMapping.Add(0, request.DocIDFieldName)
+	requestMapping.Add(1, "title")
+	requestMapping.Add(2, "score")
+	requestMapping.RenderKeys = []core.RenderKey{{Key: "headline", Index: 1}}
+
+	planned, err := planner.View(
+		&mapper.Select{DocumentMapping: requestMapping},
+		incrementalPlannerCollection{version: definition},
+	)
+	require.NoError(t, err)
+	view, ok := planned.(*viewNode)
+	require.True(t, ok)
+	fetcher, ok := view.Source().(*incrementalViewFetcher)
+	require.True(t, ok, "an active provider must bypass direct stored-query evaluation")
+
+	// Key order is a,m,z, deliberately different from document-short-ID order z,a,m.
+	putIncrementalPlannerRow(t, planner, txn, "z", 10, "alpha", 2)
+	putIncrementalPlannerRow(t, planner, txn, "a", 20, "gamma", 3)
+	putIncrementalPlannerRow(t, planner, txn, "m", 30, "beta", 1)
+	require.NoError(t, fetcher.Init())
+
+	var ids []string
+	for {
+		next, nextErr := fetcher.Next()
+		require.NoError(t, nextErr)
+		if !next {
+			break
+		}
+		value := fetcher.Value()
+		ids = append(ids, value.GetID())
+	}
+	require.Equal(t, []string{"z", "a", "m"}, ids)
+
+	// The stored source mapping is schema-positioned, independent of caller aliases.
+	require.Empty(t, fetcher.DocumentMap().RenderKeys)
+	require.Equal(t, []int{0}, fetcher.DocumentMap().IndexesByName[request.DocIDFieldName])
+	require.Equal(t, []int{1}, fetcher.DocumentMap().IndexesByName["title"])
+	require.Equal(t, []int{2}, fetcher.DocumentMap().IndexesByName["score"])
+
+	// The caller mapping existed before planning, so its alias cannot leak into the stored source mapping.
+	require.NoError(t, fetcher.Init())
+	selection := &selectNode{
+		planner: planner,
+		source:  view,
+		filter: &mapper.Filter{Conditions: map[connor.FilterKey]any{
+			&mapper.PropertyIndex{Index: 2}: map[connor.FilterKey]any{
+				&mapper.Operator{Operation: "_gt"}: int64(1),
+			},
+		}},
+		docMapper: docMapper{requestMapping},
+	}
+	order := &orderNode{
+		p:    planner,
+		plan: selection,
+		ordering: []mapper.OrderCondition{{
+			FieldIndexes: []int{1},
+			Direction:    mapper.DESC,
+		}},
+		needSort:  true,
+		docMapper: docMapper{requestMapping},
+	}
+	limit := &limitNode{
+		p:         planner,
+		plan:      order,
+		limit:     1,
+		offset:    1,
+		docMapper: docMapper{requestMapping},
+	}
+
+	require.Same(t, order, limit.Source())
+	require.Same(t, selection, order.Source())
+	require.Same(t, view, selection.Source())
+	require.Same(t, fetcher, view.Source())
+	next, err := limit.Next()
+	require.NoError(t, err)
+	require.True(t, next)
+	require.Equal(t, map[string]any{"headline": "alpha"}, requestMapping.ToMap(limit.Value()))
+	next, err = limit.Next()
+	require.NoError(t, err)
+	require.False(t, next)
+
+	require.NoError(t, fetcher.Close())
+	require.NoError(t, fetcher.Close())
+}
+
+func TestIncrementalViewFetcherRejectsInvalidStoredRows(t *testing.T) {
+	tests := []struct {
+		name string
+		seed func(t *testing.T, planner *Planner, txn datastore.Txn)
+	}{
+		{
+			name: "invalid key",
+			seed: func(t *testing.T, planner *Planner, txn datastore.Txn) {
+				prefix := keys.NewViewRowEpochPrefix(incrementalPlannerViewShortID, incrementalPlannerEpoch).Bytes()
+				invalid := append(append([]byte(nil), prefix...), 0xff)
+				require.NoError(t, txn.Systemstore().Set(
+					planner.ctx,
+					invalid,
+					incrementalPlannerOutcome(t, 1, "stored", 1),
+				))
+			},
+		},
+		{
+			name: "corrupt outcome",
+			seed: func(t *testing.T, planner *Planner, txn datastore.Txn) {
+				require.NoError(t, txn.Systemstore().Set(
+					planner.ctx,
+					keys.NewViewRowKey(incrementalPlannerViewShortID, incrementalPlannerEpoch, []byte("doc")).Bytes(),
+					[]byte{1},
+				))
+			},
+		},
+		{
+			name: "noncanonical outcome",
+			seed: func(t *testing.T, planner *Planner, txn datastore.Txn) {
+				canonical := incrementalPlannerOutcome(t, 1, "stored", 1)
+				noncanonical := append([]byte(nil), canonical[:2]...)
+				noncanonical = append(noncanonical, 0x18, 0x01)
+				noncanonical = append(noncanonical, canonical[3:]...)
+				require.NoError(t, txn.Systemstore().Set(
+					planner.ctx,
+					keys.NewViewRowKey(incrementalPlannerViewShortID, incrementalPlannerEpoch, []byte("doc")).Bytes(),
+					noncanonical,
+				))
+			},
+		},
+		{
+			name: "evaluation error outcome",
+			seed: func(t *testing.T, planner *Planner, txn datastore.Txn) {
+				value, err := views.EncodeRowOutcome(views.RowOutcome{
+					DocShortID:      1,
+					EvaluationError: &views.EvaluationError{Code: "evaluation_failed"},
+				})
+				require.NoError(t, err)
+				require.NoError(t, txn.Systemstore().Set(
+					planner.ctx,
+					keys.NewViewRowKey(incrementalPlannerViewShortID, incrementalPlannerEpoch, []byte("doc")).Bytes(),
+					value,
+				))
+			},
+		},
+		{
+			name: "schema width mismatch",
+			seed: func(t *testing.T, planner *Planner, txn datastore.Txn) {
+				row := core.Doc{Fields: core.DocFields{nil, "stored"}}
+				value, err := views.EncodeRowOutcome(views.RowOutcome{DocShortID: 1, Row: &row})
+				require.NoError(t, err)
+				require.NoError(t, txn.Systemstore().Set(
+					planner.ctx,
+					keys.NewViewRowKey(incrementalPlannerViewShortID, incrementalPlannerEpoch, []byte("doc")).Bytes(),
+					value,
+				))
+			},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			provider := &incrementalPlannerProvider{epoch: incrementalPlannerEpoch, serve: true}
+			planner, txn := incrementalPlannerHarness(t, provider)
+			fetcher, serve, err := planner.newIncrementalViewFetcher(incrementalPlannerDefinition())
+			require.NoError(t, err)
+			require.True(t, serve)
+			test.seed(t, planner, txn)
+			require.Error(t, fetcher.Init())
+			next, nextErr := fetcher.Next()
+			require.NoError(t, nextErr)
+			require.False(t, next, "an init failure must not expose a partial buffer")
+			require.NoError(t, fetcher.Close())
+			require.NoError(t, fetcher.Close())
+		})
+	}
+}
+
+func TestManualMaterializedViewStillUsesLegacyCacheFetcher(t *testing.T) {
+	mapping := core.NewDocumentMapping()
+	mapping.Add(0, request.DocIDFieldName)
+	planner := &Planner{}
+	collection := incrementalPlannerCollection{version: client.CollectionVersion{
+		IsMaterialized: true,
+		IsIncremental:  false,
+	}}
+
+	node, err := planner.View(&mapper.Select{DocumentMapping: mapping}, collection)
+	require.NoError(t, err)
+	view, ok := node.(*viewNode)
+	require.True(t, ok)
+	_, ok = view.Source().(*cachedViewFetcher)
+	require.True(t, ok)
+}
