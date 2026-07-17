@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"sort"
 	"strconv"
+	"time"
 )
 
 // BackfillCandidate identifies one source document in scan order.
@@ -53,7 +54,7 @@ func BackfillStep(ctx context.Context, request BackfillRequest) (StepResult, err
 		return StepResult{}, err
 	}
 	if deadlineReached(request.Budget.SoftDeadline) {
-		return StepResult{}, nil
+		return StepResult{SoftDeadlineExceeded: true}, nil
 	}
 	runnable := plans[0]
 	sourceShortID, source, err := nextBackfillSource(runnable)
@@ -159,7 +160,7 @@ func BackfillStep(ctx context.Context, request BackfillRequest) (StepResult, err
 			return StepResult{}, err
 		}
 		if !applied {
-			return exportStepResult(overlay, runner.completed), nil
+			return exportStepResult(overlay, runner.completed, request.Budget.SoftDeadline), nil
 		}
 		expectedCursor = nextCursor
 	}
@@ -177,7 +178,7 @@ func BackfillStep(ctx context.Context, request BackfillRequest) (StepResult, err
 			return StepResult{}, err
 		}
 		if !applied {
-			return exportStepResult(overlay, runner.completed), nil
+			return exportStepResult(overlay, runner.completed, request.Budget.SoftDeadline), nil
 		}
 	}
 
@@ -190,7 +191,7 @@ func BackfillStep(ctx context.Context, request BackfillRequest) (StepResult, err
 	if err := ctx.Err(); err != nil {
 		return StepResult{}, err
 	}
-	return exportStepResult(overlay, runner.completed), nil
+	return exportStepResult(overlay, runner.completed, request.Budget.SoftDeadline), nil
 }
 func nextBackfillSource(runnable RunnablePlan) (uint32, string, error) {
 	sourceShortIDs := make([]uint32, 0, len(runnable.Plan.ByCollection))
@@ -254,11 +255,12 @@ func sameBackfillCursor(left, right []byte) bool {
 	return (left == nil) == (right == nil) && bytes.Equal(left, right)
 }
 
-func exportStepResult(overlay *stagedOverlay, completed int) StepResult {
+func exportStepResult(overlay *stagedOverlay, completed int, softDeadline time.Time) StepResult {
 	mutations, mutationBytes := overlay.export()
 	return StepResult{
-		Mutations:        mutations,
-		CompletedEntries: completed,
-		MutationBytes:    mutationBytes,
+		Mutations:            mutations,
+		CompletedEntries:     completed,
+		MutationBytes:        mutationBytes,
+		SoftDeadlineExceeded: deadlineReached(softDeadline),
 	}
 }

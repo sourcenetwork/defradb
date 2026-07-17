@@ -21,6 +21,7 @@ import (
 
 	"github.com/sourcenetwork/corekv"
 	"github.com/sourcenetwork/corekv/badger"
+	"github.com/sourcenetwork/corekv/leveldb"
 	"github.com/sourcenetwork/corekv/memory"
 	"github.com/sourcenetwork/immutable"
 
@@ -34,7 +35,7 @@ import (
 type engineStoreSource map[engineDocRef]core.Doc
 
 type engineStoreHarness struct {
-	t                *testing.T
+	t                testing.TB
 	root             corekv.TxnStore
 	source           engineStoreSource
 	snapshotOpen     bool
@@ -320,6 +321,61 @@ func TestDrainStepRealStoresCommitLifecycleAccountingWithEffects(t *testing.T) {
 	})
 }
 
+func TestBackfillStepRealStoresCrashReplayConverges(t *testing.T) {
+	forEachEngineStore(t, func(t *testing.T, harness *engineStoreHarness) {
+		runnable := engineStoreFilteredPlan(t, 10)
+		state := engineViewState(runnable, 0, 0)
+		stateValue, err := EncodeViewState(state)
+		require.NoError(t, err)
+		stateKey := keys.NewViewStateKey(runnable.ViewShortID).Bytes()
+		harness.apply(StepResult{Mutations: []Mutation{{Key: stateKey, Value: stateValue}}})
+		runnable.State = &state
+		harness.source[engineDocRef{collection: 7, document: 1}] =
+			engineStoreDocument("doc-1", 20, "Ada", "ignored")
+		request := BackfillRequest{
+			Plan: runnable,
+			Candidates: []BackfillCandidate{{
+				CollectionShortID: 7, DocShortID: 1, ContinuationGeneration: [16]byte{1},
+			}},
+			Budget: StepBudget{MaxEntries: 1},
+		}
+
+		reader := harness.openReader()
+		request.Reader = reader
+		beforeCrash, err := BackfillStep(context.Background(), request)
+		require.NoError(t, err)
+		require.NoError(t, reader.Close())
+		require.NotEmpty(t, beforeCrash.Mutations)
+
+		reader = harness.openReader()
+		request.Reader = reader
+		replayed, err := BackfillStep(context.Background(), request)
+		require.NoError(t, err)
+		require.NoError(t, reader.Close())
+		require.Equal(t, beforeCrash.Mutations, replayed.Mutations)
+		harness.apply(replayed)
+
+		storedState := harness.readPrefix(stateKey)[string(stateKey)]
+		state, err = DecodeViewState(storedState)
+		require.NoError(t, err)
+		runnable.State = &state
+		reader = harness.openReader()
+		completed, err := BackfillStep(context.Background(), BackfillRequest{
+			Reader: reader, Plan: runnable, AtEOF: true,
+		})
+		require.NoError(t, err)
+		require.NoError(t, reader.Close())
+		require.NotEmpty(t, completed.Mutations)
+		harness.apply(completed)
+
+		rowKey := keys.NewViewRowKey(runnable.ViewShortID, runnable.Epoch, []byte("doc-1")).Bytes()
+		require.Contains(t, harness.readPrefix(rowKey), string(rowKey))
+		require.Empty(t, harness.readPrefix(
+			keys.NewViewWorkViewPrefix(runnable.ViewShortID).Bytes(),
+		))
+	})
+}
+
 func forEachEngineStore(t *testing.T, test func(*testing.T, *engineStoreHarness)) {
 	t.Helper()
 	backends := []struct {
@@ -336,6 +392,14 @@ func forEachEngineStore(t *testing.T, test func(*testing.T, *engineStoreHarness)
 			name: "badger",
 			open: func(t *testing.T) corekv.TxnStore {
 				store, err := badger.NewDatastore("", badgerds.DefaultOptions("").WithInMemory(true).WithLogger(nil))
+				require.NoError(t, err)
+				return store
+			},
+		},
+		{
+			name: "leveldb",
+			open: func(t *testing.T) corekv.TxnStore {
+				store, err := leveldb.NewDatastore(t.TempDir(), nil)
 				require.NoError(t, err)
 				return store
 			},
@@ -440,6 +504,9 @@ func (h *engineStoreHarness) readPrefix(prefix []byte) map[string][]byte {
 		}
 		value, err := iterator.Value()
 		require.NoError(h.t, err)
+		if value == nil {
+			value = []byte{}
+		}
 		result[string(bytes.Clone(iterator.Key()))] = bytes.Clone(value)
 	}
 	require.NoError(h.t, iterator.Close())
@@ -528,7 +595,7 @@ func (i *engineStoreIterator) Close() error {
 	return i.inner.Close()
 }
 
-func engineStoreFilteredPlan(t *testing.T, viewShortID uint32) RunnablePlan {
+func engineStoreFilteredPlan(t testing.TB, viewShortID uint32) RunnablePlan {
 	t.Helper()
 	source := compilerSource()
 	query := compilerQuery()
@@ -586,7 +653,7 @@ func engineStoreDirtyWithGroup(groupID [16]byte, groupSize uint32, docShortID ui
 	}
 }
 
-func assertSortedMutations(t *testing.T, mutations []Mutation) {
+func assertSortedMutations(t testing.TB, mutations []Mutation) {
 	t.Helper()
 	for index := 1; index < len(mutations); index++ {
 		require.Negative(t, bytes.Compare(mutations[index-1].Key, mutations[index].Key))
@@ -657,7 +724,7 @@ func mustEncodeRow(t *testing.T, outcome RowOutcome) []byte {
 	return value
 }
 
-func mustEncodeDirty(t *testing.T, entry DirtyEntry) []byte {
+func mustEncodeDirty(t testing.TB, entry DirtyEntry) []byte {
 	t.Helper()
 	value, err := EncodeDirtyEntry(entry)
 	require.NoError(t, err)

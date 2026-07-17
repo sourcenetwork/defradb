@@ -101,9 +101,10 @@ type Mutation struct {
 // StepResult is an atomic commit proposal. Mutations are unique and sorted by
 // key; MutationBytes is their exact encoded key-plus-value cost.
 type StepResult struct {
-	Mutations        []Mutation
-	CompletedEntries int
-	MutationBytes    int
+	Mutations            []Mutation
+	CompletedEntries     int
+	MutationBytes        int
+	SoftDeadlineExceeded bool
 }
 
 // ErrCorruptViewState classifies malformed or inconsistent durable engine state.
@@ -184,7 +185,7 @@ func DrainStep(ctx context.Context, request StepRequest) (StepResult, error) {
 		return StepResult{}, err
 	}
 	if deadlineReached(request.Budget.SoftDeadline) {
-		return StepResult{}, nil
+		return StepResult{SoftDeadlineExceeded: true}, nil
 	}
 
 	managedViews, err := validateLifecycleStates(ctx, request.Reader, plans)
@@ -237,9 +238,10 @@ func DrainStep(ctx context.Context, request StepRequest) (StepResult, error) {
 
 	mutations, mutationBytes := overlay.export()
 	return StepResult{
-		Mutations:        mutations,
-		CompletedEntries: runner.completed,
-		MutationBytes:    mutationBytes,
+		Mutations:            mutations,
+		CompletedEntries:     runner.completed,
+		MutationBytes:        mutationBytes,
+		SoftDeadlineExceeded: deadlineReached(request.Budget.SoftDeadline),
 	}, nil
 }
 

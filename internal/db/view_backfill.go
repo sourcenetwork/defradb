@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/sourcenetwork/corekv"
+	"github.com/sourcenetwork/corelog"
 
 	"github.com/sourcenetwork/defradb/internal/datastore"
 	"github.com/sourcenetwork/defradb/internal/keys"
@@ -203,6 +204,13 @@ func (db *DB) runViewBackfill(
 			return false, false, &viewStepFailure{viewShortID: entry.ViewShortID, err: err}
 		}
 		return false, false, err
+	}
+	if result.SoftDeadlineExceeded && result.CompletedEntries == 0 {
+		log.Info(
+			"incremental view backfill exceeded soft slice",
+			corelog.Any("ViewShortID", entry.ViewShortID),
+			corelog.Any("CompletedEntries", result.CompletedEntries),
+		)
 	}
 	if len(result.Mutations) == 0 {
 		return false, true, nil

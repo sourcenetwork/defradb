@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/sourcenetwork/corelog"
 	"github.com/sourcenetwork/defradb/client"
 	"github.com/sourcenetwork/defradb/event"
 	"github.com/sourcenetwork/defradb/internal/datastore"
@@ -513,6 +514,13 @@ func (db *DB) stepViewDrain(ctx context.Context, worker *viewWorker, mode views.
 			return false, &viewStepFailure{viewShortID: selectedView, err: err}
 		}
 		return false, err
+	}
+	if result.SoftDeadlineExceeded && result.CompletedEntries == 0 {
+		log.Info(
+			"incremental view worker exceeded soft slice",
+			corelog.Any("Mode", mode),
+			corelog.Any("CompletedEntries", result.CompletedEntries),
+		)
 	}
 	if len(result.Mutations) == 0 {
 		return false, nil

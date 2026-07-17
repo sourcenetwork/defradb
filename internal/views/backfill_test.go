@@ -14,6 +14,7 @@ import (
 	"context"
 	"encoding/binary"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -83,6 +84,19 @@ func TestBackfillStepPresentAbsentWatermarkEOFAndBudgetContinuation(t *testing.T
 	require.NotNil(t, state.ScanCursors["7"])
 	require.Empty(t, state.ScanCursors["7"])
 	engineRequireRowName(t, reader, runnable, "doc-1", "Ada")
+}
+func TestBackfillStepReportsSoftDeadline(t *testing.T) {
+	runnable := engineRunnablePlan(t, 10)
+	state := engineViewState(runnable, 0, 0)
+	runnable.State = &state
+	result, err := BackfillStep(context.Background(), BackfillRequest{
+		Reader: newEngineMemoryReader(),
+		Plan:   runnable,
+		Budget: StepBudget{SoftDeadline: time.Now().Add(-time.Second)},
+	})
+	require.NoError(t, err)
+	require.Empty(t, result.Mutations)
+	require.True(t, result.SoftDeadlineExceeded)
 }
 
 func TestBackfillStepStateEffectsAndEvaluationErrorsAreAtomic(t *testing.T) {

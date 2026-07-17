@@ -13,6 +13,7 @@ package db
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -105,6 +106,48 @@ func TestCollectionTruncateRemovesDocIDMappings(t *testing.T) {
 	)
 	require.NoError(t, err)
 	require.Empty(t, blockDocIDs)
+}
+func TestCollectionTruncateWaitsForUserTransactionOnEveryBackend(t *testing.T) {
+	for _, factory := range viewStepStoreFactories() {
+		factory := factory
+		t.Run(factory.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			db := newViewStepTestDB(t, ctx, factory)
+			_, err := db.AddCollection(ctx, userDocIDTestSchema)
+			require.NoError(t, err)
+			collection, err := db.GetCollectionByName(ctx, "User")
+			require.NoError(t, err)
+			collectionShortID, err := id.GetUncachedCollectionShortID(
+				ctx,
+				collection.CollectionID(),
+				db.Multistore().Systemstore(),
+			)
+			require.NoError(t, err)
+
+			userTxn, err := db.NewTxn(true)
+			require.NoError(t, err)
+			concrete, ok := userTxn.(*Txn)
+			require.True(t, ok)
+			db.lockSet.CollectionRLock(concrete, collectionShortID)
+
+			truncated := make(chan error, 1)
+			go func() { truncated <- collection.Truncate(ctx) }()
+			select {
+			case err := <-truncated:
+				t.Fatalf("truncate returned before user transaction closed: %v", err)
+			case <-time.After(25 * time.Millisecond):
+			}
+
+			userTxn.Discard()
+			select {
+			case err := <-truncated:
+				require.NoError(t, err)
+			case <-ctx.Done():
+				t.Fatal("truncate deadlocked after user transaction closed")
+			}
+		})
+	}
 }
 
 func TestCollectionDeleteDocIDMappingsRemovesDocAliases(t *testing.T) {

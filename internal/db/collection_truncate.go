@@ -45,7 +45,12 @@ func (p truncatePrefix) Bytes() []byte {
 func (c *collection) Truncate(
 	ctx context.Context, opts ...options.Enumerable[options.TruncateCollectionOptions],
 ) error {
-	ctx, _, _ = getTxnAndSetCtxForCollection(ctx, c)
+	ctx, existingTxn, _ := getTxnAndSetCtxForCollection(ctx, c)
+	// DB transactions already hold this gate; implicit truncates need the same worker exclusion.
+	if _, hasDBTxn := existingTxn.(*Txn); !hasDBTxn {
+		c.db.viewTxnGate.RLock()
+		defer c.db.viewTxnGate.RUnlock()
+	}
 
 	ctx, span := tracer.Start(ctx)
 	defer span.End()

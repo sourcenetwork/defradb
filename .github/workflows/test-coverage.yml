@@ -208,15 +208,23 @@ jobs:
           coverage-path: coverage.txt
 
 
-  # This job runs the materialized view tests using default configuration, on linux.
+  # This job runs both maintained view modes using default configuration, on linux.
   test-coverage-view:
-    name: Test coverage view job
+    name: Test coverage ${{ matrix.view-type }} view job
+
+    strategy:
+      fail-fast: false
+      matrix:
+        view-type: [materialized, incremental]
 
     runs-on: runs-on=${{ github.run_id }}-${{ github.run_attempt }}-${{ strategy.job-index }}/\
       spot=pco/cpu=16+32/family=c6*+c7*/disk=large/extras=s3-cache
 
     env:
-      DEFRA_VIEW_TYPE: materialized
+      DEFRA_VIEW_TYPE: ${{ matrix.view-type }}
+
+      # The checked-in seed corpus remains bounded in PR CI; local runs can raise this.
+      DEFRA_VIEW_PROPERTY_STEPS: 10
 
     steps:
       - name: Enable RunsOn action
@@ -233,7 +241,7 @@ jobs:
       - name: Test coverage & save coverage report in an artifact
         uses: ./.github/composites/test-coverage-with-artifact
         with:
-          coverage-artifact-name: "coverage_view_materialized"
+          coverage-artifact-name: "coverage_view_${{ matrix.view-type }}"
           coverage-path: coverage.txt
 
 
@@ -425,7 +433,7 @@ jobs:
       - test-coverage-basic           # 24 test(s)
       - test-coverage-document-acp    #  3 test(s)
       - test-coverage-lens            #  2 test(s)
-      - test-coverage-view            #  1 test(s)
+      - test-coverage-view            #  2 test(s)
       - test-coverage-encryption      #  1 test(s)
       - test-coverage-telemetry       #  1 test(s)
       - test-coverage-js              #  1 test(s)

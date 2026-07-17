@@ -36,8 +36,9 @@ type engineDocRef struct {
 }
 
 type engineMemoryReader struct {
-	values map[string][]byte
-	docs   map[engineDocRef]core.Doc
+	values    map[string][]byte
+	docs      map[engineDocRef]core.Doc
+	readDelay time.Duration
 }
 
 func newEngineMemoryReader() *engineMemoryReader {
@@ -77,6 +78,9 @@ func (r *engineMemoryReader) ReadDocument(
 	collectionShortID uint32,
 	docShortID uint64,
 ) (core.Doc, bool, error) {
+	if r.readDelay > 0 {
+		time.Sleep(r.readDelay)
+	}
 	doc, found := r.docs[engineDocRef{collection: collectionShortID, document: docShortID}]
 	if !found {
 		return core.Doc{}, false, nil
@@ -707,7 +711,15 @@ func TestDrainStepContextCancellationAndSoftDeadline(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, soft.Mutations)
 	require.Zero(t, soft.CompletedEntries)
+	require.True(t, soft.SoftDeadlineExceeded)
 	require.Contains(t, reader.values, string(keys.NewViewDirtyKey(1, 0).Bytes()))
+
+	reader.readDelay = 10 * time.Millisecond
+	request.Budget.SoftDeadline = time.Now().Add(time.Millisecond)
+	overrun, err := DrainStep(context.Background(), request)
+	require.NoError(t, err)
+	require.NotEmpty(t, overrun.Mutations)
+	require.True(t, overrun.SoftDeadlineExceeded)
 }
 
 func TestDrainStepRestartAfterEveryBatchConverges(t *testing.T) {
@@ -1599,6 +1611,7 @@ func TestDrainStepAffectedContinuationExactBytesAndDeadline(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, deadline.Mutations)
 	require.Zero(t, deadline.CompletedEntries)
+	require.True(t, deadline.SoftDeadlineExceeded)
 }
 
 func engineAffectedRunnable() RunnablePlan {
@@ -1663,7 +1676,7 @@ func enginePutRawTrace(
 	reader.values[string(key)] = encoded
 }
 
-func engineRunnablePlan(t *testing.T, viewShortID uint32) RunnablePlan {
+func engineRunnablePlan(t testing.TB, viewShortID uint32) RunnablePlan {
 	t.Helper()
 	source := compilerSource()
 	plan, err := Compile(compilerView(compilerQuery()), map[string]client.CollectionVersion{source.Name: source}, nil)

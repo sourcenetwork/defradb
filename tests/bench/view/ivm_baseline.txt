@@ -1,0 +1,23 @@
+Incremental view maintenance benchmark baseline
+Recorded: 2026-07-16
+CPU: AMD Ryzen AI 9 HX PRO 370 w/ Radeon 890M
+Command: go test ./internal/db ./internal/views -run '^$' -bench '^BenchmarkView' -benchtime=100x -count=1 -benchmem
+
+BenchmarkViewCaptureGateAndDirtyPut/memory-18             100    194236 ns/op     70382 B/op     886 allocs/op
+BenchmarkViewCaptureGateAndDirtyPut/badger-18             100    241734 ns/op     76604 B/op    1168 allocs/op
+BenchmarkViewCaptureGateAndDirtyPut/leveldb-18            100   4168511 ns/op    265085 B/op    1672 allocs/op
+BenchmarkViewDirtyPutCommit/memory-18                     100      1976 ns/op       771 B/op      14 allocs/op
+BenchmarkViewDirtyPutCommit/badger-18                     100     41933 ns/op     75582 B/op      37 allocs/op
+BenchmarkViewDirtyPutCommit/leveldb-18                    100   4117467 ns/op     60531 B/op     150 allocs/op
+BenchmarkViewDrainAndAssembly/memory-18                   100     62729 ns/op     23424 B/op     530 allocs/op
+BenchmarkViewDrainAndAssembly/badger-18                   100     56794 ns/op     20870 B/op     561 allocs/op
+BenchmarkViewDrainAndAssembly/leveldb-18                  100     77479 ns/op     30628 B/op     611 allocs/op
+BenchmarkViewContinuationFanout/memory-18                 100     34034 ns/op     18824 B/op     413 allocs/op
+BenchmarkViewContinuationFanout/badger-18                 100    171576 ns/op     38781 B/op     826 allocs/op
+BenchmarkViewContinuationFanout/leveldb-18                100     62316 ns/op     26578 B/op     481 allocs/op
+BenchmarkViewBackfill/memory-18                           100     56849 ns/op     24587 B/op     553 allocs/op
+BenchmarkViewBackfill/badger-18                           100     54060 ns/op     23216 B/op     583 allocs/op
+BenchmarkViewBackfill/leveldb-18                          100     78261 ns/op     32525 B/op     631 allocs/op
+BenchmarkViewServeRow/memory-18                           100      8015 ns/op      2600 B/op      92 allocs/op
+BenchmarkViewServeRow/badger-18                           100     14136 ns/op     76676 B/op     101 allocs/op
+BenchmarkViewServeRow/leveldb-18                          100     23343 ns/op      8704 B/op     100 allocs/op
