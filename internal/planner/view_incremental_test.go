@@ -14,6 +14,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/require"
 
@@ -98,6 +99,14 @@ func incrementalPlannerDefinition() client.CollectionVersion {
 	}
 }
 
+func incrementalPlannerGroupedDefinition(groupFields []string) client.CollectionVersion {
+	definition := incrementalPlannerDefinition()
+	definition.Query = immutable.Some(client.QuerySource{Query: request.Select{
+		Groupable: request.Groupable{GroupBy: immutable.Some(request.GroupBy{Fields: groupFields})},
+	}})
+	return definition
+}
+
 func incrementalPlannerOutcome(t *testing.T, docShortID uint64, title string, score int64) []byte {
 	t.Helper()
 	row := core.Doc{
@@ -107,6 +116,21 @@ func incrementalPlannerOutcome(t *testing.T, docShortID uint64, title string, sc
 	value, err := views.EncodeRowOutcome(views.RowOutcome{DocShortID: docShortID, Row: &row})
 	require.NoError(t, err)
 	return value
+}
+
+func putIncrementalPlannerRawRow(
+	t *testing.T,
+	planner *Planner,
+	txn datastore.Txn,
+	rowKey []byte,
+	value []byte,
+) {
+	t.Helper()
+	require.NoError(t, txn.Systemstore().Set(
+		planner.ctx,
+		keys.NewViewRowKey(incrementalPlannerViewShortID, incrementalPlannerEpoch, rowKey).Bytes(),
+		value,
+	))
 }
 
 func putIncrementalPlannerRow(
@@ -119,11 +143,13 @@ func putIncrementalPlannerRow(
 	score int64,
 ) {
 	t.Helper()
-	require.NoError(t, txn.Systemstore().Set(
-		planner.ctx,
-		keys.NewViewRowKey(incrementalPlannerViewShortID, incrementalPlannerEpoch, []byte(docID)).Bytes(),
+	putIncrementalPlannerRawRow(
+		t,
+		planner,
+		txn,
+		[]byte(docID),
 		incrementalPlannerOutcome(t, docShortID, title, score),
-	))
+	)
 }
 
 func TestIncrementalViewProviderFallbackAndError(t *testing.T) {
@@ -250,6 +276,114 @@ func TestIncrementalViewFetcherBuffersOrdersAndLeavesCallerOperationsAboveRows(t
 
 	require.NoError(t, fetcher.Close())
 	require.NoError(t, fetcher.Close())
+}
+
+func TestIncrementalViewFetcherGroupedBinaryKeysPreserveIteratorOrder(t *testing.T) {
+	provider := &incrementalPlannerProvider{epoch: incrementalPlannerEpoch, serve: true}
+	planner, txn := incrementalPlannerHarness(t, provider)
+	fetcher, serve, err := planner.newIncrementalViewFetcher(
+		incrementalPlannerGroupedDefinition([]string{"title"}),
+	)
+	require.NoError(t, err)
+	require.True(t, serve)
+	require.True(t, fetcher.grouped)
+
+	emptyKey := keys.EncodeViewGroupKey([]client.NormalValue{client.NewNormalString("")})
+	alphaKey := keys.EncodeViewGroupKey([]client.NormalValue{client.NewNormalString("a")})
+	binaryKey := keys.EncodeViewGroupKey([]client.NormalValue{client.NewNormalString("b\xff")})
+	require.False(t, utf8.Valid(binaryKey))
+
+	// Insert in reverse order. The fetcher must retain the datastore's encoded-key order.
+	putIncrementalPlannerRawRow(
+		t, planner, txn, binaryKey, incrementalPlannerOutcome(t, 0, "binary", 3),
+	)
+	putIncrementalPlannerRawRow(
+		t, planner, txn, alphaKey, incrementalPlannerOutcome(t, 0, "alpha", 2),
+	)
+	putIncrementalPlannerRawRow(
+		t, planner, txn, emptyKey, incrementalPlannerOutcome(t, 0, "empty", 1),
+	)
+	require.NoError(t, fetcher.Init())
+
+	var titles []any
+	var ids []string
+	for {
+		next, nextErr := fetcher.Next()
+		require.NoError(t, nextErr)
+		if !next {
+			break
+		}
+		value := fetcher.Value()
+		titles = append(titles, value.Fields[1])
+		ids = append(ids, value.GetID())
+	}
+	require.Equal(t, []any{"empty", "alpha", "binary"}, titles)
+	require.Equal(t, []string{"", "", ""}, ids)
+}
+
+func TestIncrementalViewFetcherGroupedCorruptionExposesNoPartialRows(t *testing.T) {
+	provider := &incrementalPlannerProvider{epoch: incrementalPlannerEpoch, serve: true}
+	planner, txn := incrementalPlannerHarness(t, provider)
+	fetcher, serve, err := planner.newIncrementalViewFetcher(
+		incrementalPlannerGroupedDefinition([]string{"title"}),
+	)
+	require.NoError(t, err)
+	require.True(t, serve)
+
+	firstKey := keys.EncodeViewGroupKey([]client.NormalValue{client.NewNormalString("a")})
+	corruptKey := keys.EncodeViewGroupKey([]client.NormalValue{client.NewNormalString("b")})
+	putIncrementalPlannerRawRow(
+		t, planner, txn, firstKey, incrementalPlannerOutcome(t, 0, "valid", 1),
+	)
+	putIncrementalPlannerRawRow(
+		t, planner, txn, corruptKey, incrementalPlannerOutcome(t, 9, "corrupt", 2),
+	)
+
+	require.ErrorContains(t, fetcher.Init(), "has a document short ID")
+	next, nextErr := fetcher.Next()
+	require.NoError(t, nextErr)
+	require.False(t, next)
+}
+
+func TestIncrementalViewFetcherGroupedEmptyKeyRules(t *testing.T) {
+	t.Run("zero group fields accept the encoded empty key", func(t *testing.T) {
+		provider := &incrementalPlannerProvider{epoch: incrementalPlannerEpoch, serve: true}
+		planner, txn := incrementalPlannerHarness(t, provider)
+		fetcher, serve, err := planner.newIncrementalViewFetcher(
+			incrementalPlannerGroupedDefinition([]string{}),
+		)
+		require.NoError(t, err)
+		require.True(t, serve)
+		putIncrementalPlannerRawRow(
+			t, planner, txn, []byte{}, incrementalPlannerOutcome(t, 0, "all", 1),
+		)
+
+		require.NoError(t, fetcher.Init())
+		next, nextErr := fetcher.Next()
+		require.NoError(t, nextErr)
+		require.True(t, next)
+		value := fetcher.Value()
+		require.Equal(t, "all", value.Fields[1])
+		require.Empty(t, value.GetID())
+	})
+
+	t.Run("nonempty group fields reject an empty key", func(t *testing.T) {
+		provider := &incrementalPlannerProvider{epoch: incrementalPlannerEpoch, serve: true}
+		planner, txn := incrementalPlannerHarness(t, provider)
+		fetcher, serve, err := planner.newIncrementalViewFetcher(
+			incrementalPlannerGroupedDefinition([]string{"title"}),
+		)
+		require.NoError(t, err)
+		require.True(t, serve)
+		putIncrementalPlannerRawRow(
+			t, planner, txn, []byte{}, incrementalPlannerOutcome(t, 0, "invalid", 1),
+		)
+
+		require.Error(t, fetcher.Init())
+		next, nextErr := fetcher.Next()
+		require.NoError(t, nextErr)
+		require.False(t, next)
+	})
 }
 
 func TestIncrementalViewFetcherMapsNestedRepeatedAndSelfReferentialRows(t *testing.T) {
@@ -427,6 +561,37 @@ func TestIncrementalViewFetcherRejectsInvalidStoredRows(t *testing.T) {
 					invalid,
 					incrementalPlannerOutcome(t, 1, "stored", 1),
 				))
+			},
+		},
+		{
+			name: "non-UTF8 document row key",
+			seed: func(t *testing.T, planner *Planner, txn datastore.Txn) {
+				putIncrementalPlannerRawRow(
+					t,
+					planner,
+					txn,
+					[]byte{0xff},
+					incrementalPlannerOutcome(t, 1, "stored", 1),
+				)
+			},
+		},
+		{
+			name: "zero document short ID",
+			seed: func(t *testing.T, planner *Planner, txn datastore.Txn) {
+				putIncrementalPlannerRawRow(
+					t,
+					planner,
+					txn,
+					[]byte("doc"),
+					incrementalPlannerOutcome(t, 0, "stored", 1),
+				)
+			},
+		},
+		{
+			name: "duplicate document short ID",
+			seed: func(t *testing.T, planner *Planner, txn datastore.Txn) {
+				putIncrementalPlannerRow(t, planner, txn, "a", 1, "first", 1)
+				putIncrementalPlannerRow(t, planner, txn, "b", 1, "second", 2)
 			},
 		},
 		{

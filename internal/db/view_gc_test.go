@@ -285,7 +285,6 @@ func newViewGCTestDB(t *testing.T) (context.Context, *DB, *viewWorker) {
 	ctx := context.Background()
 	db := newViewStepTestDB(t, ctx, viewStepStoreFactories()[0])
 	db.viewWorker.stop()
-	db.recoveryWG.Wait()
 	worker := db.viewWorker
 	worker.config.MaxEntries = 100
 	worker.config.MaxBytes = 0

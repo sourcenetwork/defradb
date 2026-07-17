@@ -32,6 +32,7 @@ type finding struct {
 type classifier struct {
 	resolve        RelatedResolver
 	resolveHistory HistoryResolver
+	rootGrouped    bool
 	findings       []finding
 }
 
@@ -42,12 +43,16 @@ func Classify(
 	resolve RelatedResolver,
 	resolveHistory HistoryResolver,
 ) error {
-	c := classifier{resolve: resolve, resolveHistory: resolveHistory}
+	c := classifier{
+		resolve:        resolve,
+		resolveHistory: resolveHistory,
+		rootGrouped:    source.Query.GroupBy.HasValue(),
+	}
 	c.inspectCollection(root, []string{"source"})
 	if source.Transform.HasValue() {
 		c.add(ReasonViewLens, []string{"transform"})
 	}
-	if err := c.walkSelect(&source.Query, root, nil, false); err != nil {
+	if err := c.walkSelect(&source.Query, root, nil, false, 0); err != nil {
 		return err
 	}
 	if len(c.findings) == 0 {
@@ -70,6 +75,7 @@ func (c *classifier) walkSelect(
 	collection client.CollectionVersion,
 	path []string,
 	grouped bool,
+	depth int,
 ) error {
 	c.inspectOptions(selectRequest, path)
 	if selectRequest.Filter.HasValue() {
@@ -84,9 +90,18 @@ func (c *classifier) walkSelect(
 		}
 	}
 
-	grouped = grouped || selectRequest.GroupBy.HasValue()
 	if selectRequest.GroupBy.HasValue() {
-		c.add(ReasonViewGroupByPhase3, appendPath(path, "groupBy"))
+		grouped = true
+		groupByPath := appendPath(path, "groupBy")
+		if depth > 0 {
+			c.add(ReasonViewGroupByPhase3, groupByPath)
+		} else {
+			for _, name := range selectRequest.GroupBy.Value().Fields {
+				if field, ok := collection.GetFieldByName(name); ok && field.Kind.IsObject() {
+					c.add(ReasonViewGroupedRelation, appendPath(groupByPath, name))
+				}
+			}
+		}
 	}
 
 	for _, selection := range selectRequest.Fields {
@@ -100,14 +115,16 @@ func (c *classifier) walkSelect(
 			childPath := appendPath(path, typed.Name)
 			if typed.Name == request.VersionFieldName {
 				c.add(ReasonViewVersion, childPath)
-				if err := c.walkSelect(typed, collection, childPath, grouped); err != nil {
+				if err := c.walkSelect(typed, collection, childPath, grouped, depth+1); err != nil {
 					return err
 				}
 				continue
 			}
 			if typed.Name == request.GroupFieldName {
-				c.add(ReasonViewAggregatePhase3, childPath)
-				if err := c.walkSelect(typed, collection, childPath, grouped); err != nil {
+				if !c.rootGrouped {
+					c.add(ReasonViewAggregatePhase3, childPath)
+				}
+				if err := c.walkSelect(typed, collection, childPath, true, depth+1); err != nil {
 					return err
 				}
 				continue
@@ -115,7 +132,7 @@ func (c *classifier) walkSelect(
 
 			field, isField := collection.GetFieldByName(typed.Name)
 			if !isField || !field.Kind.IsObject() {
-				if err := c.walkSelect(typed, collection, childPath, grouped); err != nil {
+				if err := c.walkSelect(typed, collection, childPath, grouped, depth+1); err != nil {
 					return err
 				}
 				continue
@@ -130,14 +147,17 @@ func (c *classifier) walkSelect(
 			}
 			if found {
 				c.inspectCollection(related, childPath)
-				if err := c.walkSelect(typed, related, childPath, grouped); err != nil {
+				if err := c.walkSelect(typed, related, childPath, grouped, depth+1); err != nil {
 					return err
 				}
-			} else if err := c.walkSelect(typed, collection, childPath, grouped); err != nil {
+			} else if err := c.walkSelect(typed, collection, childPath, grouped, depth+1); err != nil {
 				return err
 			}
 
 		case *request.Aggregate:
+			if selectRequest.Name == request.GroupFieldName {
+				c.add(ReasonViewAggregatePhase3, appendPath(path, typed.Name))
+			}
 			if err := c.walkAggregate(typed, collection, appendPath(path, typed.Name)); err != nil {
 				return err
 			}
@@ -148,7 +168,7 @@ func (c *classifier) walkSelect(
 		case *request.CommitSelect:
 			childPath := appendPath(path, typed.Name)
 			c.add(ReasonViewVersion, childPath)
-			if err := c.walkSelect(typed.ToSelect(), collection, childPath, grouped); err != nil {
+			if err := c.walkSelect(typed.ToSelect(), collection, childPath, grouped, depth+1); err != nil {
 				return err
 			}
 		}
@@ -182,12 +202,23 @@ func (c *classifier) walkAggregate(
 	collection client.CollectionVersion,
 	path []string,
 ) error {
-	c.add(ReasonViewAggregatePhase3, path)
+	switch aggregate.Name {
+	case request.CountFieldName,
+		request.SumFieldName,
+		request.AverageFieldName,
+		request.MinFieldName,
+		request.MaxFieldName:
+	default:
+		c.add(ReasonViewAggregatePhase3, path)
+	}
 	for _, target := range aggregate.Targets {
 		if target == nil {
 			continue
 		}
 		targetPath := appendPath(path, target.HostName)
+		if target.HostName == request.GroupFieldName && !c.rootGrouped {
+			c.add(ReasonViewAggregatePhase3, targetPath)
+		}
 		if target.OrderBy.HasValue() {
 			c.add(ReasonViewAggregateTargetOrder, appendPath(targetPath, "order"))
 		}
@@ -196,6 +227,9 @@ func (c *classifier) walkAggregate(
 		}
 		if target.Offset.HasValue() {
 			c.add(ReasonViewAggregateTargetOffset, appendPath(targetPath, "offset"))
+		}
+		if target.GroupBy.HasValue() {
+			c.add(ReasonViewGroupByPhase3, appendPath(targetPath, "groupBy"))
 		}
 
 		filterCollection := collection

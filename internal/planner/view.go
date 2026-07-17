@@ -133,6 +133,15 @@ func convertBetweenMaps(srcMap *core.DocumentMapping, dstMap *core.DocumentMappi
 	for _, renderKey := range srcMap.RenderKeys {
 		srcRenderKeysByIndex[renderKey.Index] = renderKey.Key
 	}
+	renderedNames := make(map[string]struct{})
+	for name, indexes := range srcMap.IndexesByName {
+		for _, index := range indexes {
+			if _, ok := srcRenderKeysByIndex[index]; ok {
+				renderedNames[name] = struct{}{}
+				break
+			}
+		}
+	}
 
 	for underlyingName, srcIndexes := range srcMap.IndexesByName {
 		for _, srcIndex := range srcIndexes {
@@ -142,11 +151,13 @@ func convertBetweenMaps(srcMap *core.DocumentMapping, dstMap *core.DocumentMappi
 				continue
 			}
 
-			var dstName string
-			if key, ok := srcRenderKeysByIndex[srcIndex]; ok {
+			key, isRendered := srcRenderKeysByIndex[srcIndex]
+			if _, hasRenderedSibling := renderedNames[underlyingName]; hasRenderedSibling && !isRendered {
+				continue
+			}
+			dstName := underlyingName
+			if isRendered {
 				dstName = key
-			} else {
-				dstName = underlyingName
 			}
 
 			dstIndexes, dstHasField := dstMap.IndexesByName[dstName]

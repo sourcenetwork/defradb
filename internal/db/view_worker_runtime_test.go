@@ -231,7 +231,6 @@ func TestViewWorkerDegradesThirdIdenticalViewFailure(t *testing.T) {
 	ctx := context.Background()
 	db := newViewWorkerRuntimeDB(t)
 	db.viewWorker.stop()
-	db.recoveryWG.Wait()
 	const viewShortID uint32 = 27
 	publishViewGCTestCatalog(db, viewShortID)
 	putViewGCTestStateAndKeys(

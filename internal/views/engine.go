@@ -272,9 +272,6 @@ func validateStepRequest(request StepRequest) ([]RunnablePlan, error) {
 				runnable.Epoch,
 			)
 		}
-		if runnable.Plan.Grouped {
-			return nil, fmt.Errorf("view drain: grouped plan %d is not supported", runnable.ViewShortID)
-		}
 		if runnable.Plan.Circuit == nil || len(runnable.Plan.Roles) == 0 || len(runnable.Plan.ByCollection) == 0 {
 			return nil, fmt.Errorf("view drain: plan %d is incomplete or unbound", runnable.ViewShortID)
 		}
@@ -1491,7 +1488,7 @@ func ingestTransition(
 
 		delta := inputs[role.input]
 		if oldFound {
-			if err := collectAffected(rule, old, direct, tasks); err != nil {
+			if err := collectAffected(ctx, runnable.Plan, state, rule, old, direct, tasks); err != nil {
 				return err
 			}
 			old.Sign = dataflow.Remove
@@ -1504,7 +1501,7 @@ func ingestTransition(
 				Row:        projected,
 				Sign:       dataflow.Add,
 			}
-			if err := collectAffected(rule, projectedEntry, direct, tasks); err != nil {
+			if err := collectAffected(ctx, runnable.Plan, state, rule, projectedEntry, direct, tasks); err != nil {
 				return err
 			}
 			added := projectedEntry
@@ -1560,13 +1557,24 @@ func affectedRuleForSource(plan *Plan, source dataflow.SourceID) (affectedRule, 
 }
 
 func collectAffected(
+	ctx context.Context,
+	plan *Plan,
+	state dataflow.StateStore,
 	rule affectedRule,
 	entry dataflow.Entry,
 	direct map[string][]byte,
 	tasks map[affectedTaskKey]AffectedTask,
 ) error {
 	if len(rule.hops) == 0 {
-		direct[string(entry.DocID)] = bytes.Clone(entry.DocID)
+		rowKey := entry.DocID
+		if plan.Grouped {
+			var err error
+			rowKey, err = plan.encodeGroupKey(entry.Row)
+			if err != nil {
+				return err
+			}
+		}
+		direct[string(rowKey)] = bytes.Clone(rowKey)
 		return nil
 	}
 	hop := uint16(0)
@@ -1584,12 +1592,61 @@ func collectAffected(
 		hop = 1
 	}
 	if int(hop) == len(rule.hops) {
-		direct[string(seed)] = bytes.Clone(seed)
+		rowKey, found, err := currentRootRowKey(ctx, state, plan, seed)
+		if err != nil {
+			return err
+		}
+		if found {
+			direct[string(rowKey)] = rowKey
+		}
 		return nil
 	}
 	task := AffectedTask{RuleID: uint32(rule.id), Hop: hop, Seed: bytes.Clone(seed)}
 	tasks[affectedTaskKey{rule: task.RuleID, hop: task.Hop, seed: string(task.Seed)}] = task
 	return nil
+}
+
+func currentRootRowKey(
+	ctx context.Context,
+	state dataflow.StateStore,
+	plan *Plan,
+	rootDocID []byte,
+) ([]byte, bool, error) {
+	if !plan.Grouped {
+		return bytes.Clone(rootDocID), true, nil
+	}
+	root, ok := plan.Roles[rootSourceID]
+	if !ok {
+		return nil, false, corruptf("plan has no root source role")
+	}
+	entry, found, err := scanSingleton(ctx, state, root.baseID, rootDocID, "root trace")
+	if err != nil || !found {
+		return nil, found, err
+	}
+	if !bytes.Equal(entry.DocID, rootDocID) {
+		return nil, false, corruptf("root trace row identity %q does not match key %q", entry.DocID, rootDocID)
+	}
+	rowKey, err := plan.encodeGroupKey(entry.Row)
+	if err != nil {
+		return nil, false, err
+	}
+	return rowKey, true, nil
+}
+
+func queueCurrentRoot(
+	ctx context.Context,
+	overlay *stagedOverlay,
+	runnable RunnablePlan,
+	rootDocID []byte,
+) error {
+	state := traceStore{
+		ctx: ctx, viewShortID: runnable.ViewShortID, epoch: runnable.Epoch, overlay: overlay,
+	}
+	rowKey, found, err := currentRootRowKey(ctx, state, runnable.Plan, rootDocID)
+	if err != nil || !found {
+		return err
+	}
+	return putRowWork(ctx, overlay, runnable, rowKey)
 }
 
 func affectedFK(row core.Doc, index int) ([]byte, bool, error) {
@@ -1616,8 +1673,15 @@ func affectedFK(row core.Doc, index int) ([]byte, bool, error) {
 }
 
 func putRowWork(ctx context.Context, overlay *stagedOverlay, runnable RunnablePlan, rowKey []byte) error {
+	if !validRowWorkID(runnable.Plan, rowKey) {
+		return corruptf("invalid empty row work ID")
+	}
 	key := keys.NewViewWorkKey(runnable.ViewShortID, runnable.Epoch, keys.ViewWorkRow, rowKey).Bytes()
 	return overlay.put(ctx, key, []byte{})
+}
+
+func validRowWorkID(plan *Plan, rowKey []byte) bool {
+	return len(rowKey) != 0 || plan.Grouped && len(plan.GroupFields) == 0
 }
 
 func putAffectedWork(
@@ -1816,7 +1880,7 @@ func descendAffected(
 			return corruptf("affected rule %d has invalid hop mode %d", rule.id, hop.mode)
 		}
 	}
-	if err := putRowWork(ctx, overlay, runnable, seed); err != nil {
+	if err := queueCurrentRoot(ctx, overlay, runnable, seed); err != nil {
 		return err
 	}
 	return finishAffectedBranch(ctx, overlay, workKey, work)
@@ -1995,7 +2059,7 @@ func processRowWork(ctx context.Context, runner *unitRunner, plans []RunnablePla
 		for _, pair := range pairs {
 			workKey, err := keys.DecodeViewWorkKey(pair.key)
 			if err != nil || workKey.ViewShortID != runnable.ViewShortID || workKey.Epoch != runnable.Epoch ||
-				workKey.Kind != keys.ViewWorkRow || len(workKey.WorkID) == 0 {
+				workKey.Kind != keys.ViewWorkRow || !validRowWorkID(runnable.Plan, workKey.WorkID) {
 				return corruptf("invalid row work key %q", pair.key)
 			}
 			if len(pair.value) != 0 {

@@ -240,6 +240,57 @@ func TestDrainStepRealStoresAffectedCursorCrashReplay(t *testing.T) {
 	})
 }
 
+func TestDrainStepRealStoresGroupedAffectedCursorCrashReplay(t *testing.T) {
+	forEachEngineStore(t, func(t *testing.T, harness *engineStoreHarness) {
+		runnable := engineGroupedAffectedRunnable()
+		workID, err := dirtyAffectedWorkID([16]byte{10}, 0)
+		require.NoError(t, err)
+		workValue, err := EncodeAffectedWork(AffectedWork{
+			OriginDocShortID: 77,
+			Tasks:            []AffectedTask{{RuleID: 1, Hop: 0, Seed: []byte("leaf")}},
+		})
+		require.NoError(t, err)
+		workKey := keys.NewViewWorkKey(10, 1, keys.ViewWorkContinuation, workID).Bytes()
+		reverseKey := keys.NewViewTraceKey(10, 1, []byte("reverse"), []byte("leaf"), 11).Bytes()
+		midKey := keys.NewViewTraceKey(10, 1, []byte("mid.base"), []byte("mid"), 11).Bytes()
+		rootKey := keys.NewViewTraceKey(10, 1, []byte(rootBaseTraceID), []byte("root"), 1).Bytes()
+		harness.apply(StepResult{Mutations: []Mutation{
+			{Key: workKey, Value: workValue},
+			{Key: reverseKey, Value: mustEncodeTrace(t, TraceRecord{DocID: []byte("mid"), Row: core.Doc{Fields: core.DocFields{"mid", "root"}}})},
+			{Key: midKey, Value: mustEncodeTrace(t, TraceRecord{DocID: []byte("mid"), Row: core.Doc{Fields: core.DocFields{"mid", "root"}}})},
+			{Key: rootKey, Value: mustEncodeTrace(t, TraceRecord{DocID: []byte("root"), Row: core.Doc{Fields: core.DocFields{"root", "group"}}})},
+		}})
+		groupKey, err := runnable.Plan.encodeGroupKey(core.Doc{Fields: core.DocFields{nil, "group"}})
+		require.NoError(t, err)
+		rowWorkKey := keys.NewViewWorkKey(10, 1, keys.ViewWorkRow, groupKey).Bytes()
+		request := StepRequest{
+			Mode: StepModeContinuationsOnly, Plans: []RunnablePlan{runnable},
+			Budget: StepBudget{MaxEntries: 1},
+		}
+
+		reader := harness.openReader()
+		request.Reader = reader
+		beforeCrash, err := DrainStep(context.Background(), request)
+		require.NoError(t, err)
+		require.NoError(t, reader.Close())
+		require.True(t, engineHasPut(beforeCrash, workKey))
+		require.True(t, engineHasPut(beforeCrash, rowWorkKey))
+
+		replayed, committed := harness.drainOnce(request)
+		require.True(t, committed)
+		require.Equal(t, beforeCrash.Mutations, replayed.Mutations)
+		workRecords := harness.readPrefix(keys.NewViewWorkKindPrefix(10, 1, keys.ViewWorkContinuation).Bytes())
+		continued, err := DecodeAffectedWork(workRecords[string(workKey)])
+		require.NoError(t, err)
+		require.Equal(t, uint64(11), continued.Frames[0].AfterDocShortID)
+		require.Contains(t, harness.readPrefix(keys.NewViewWorkKindPrefix(10, 1, keys.ViewWorkRow).Bytes()), string(rowWorkKey))
+
+		_, committed = harness.drainOnce(request)
+		require.True(t, committed)
+		require.Empty(t, harness.readPrefix(keys.NewViewWorkKindPrefix(10, 1, keys.ViewWorkContinuation).Bytes()))
+	})
+}
+
 func TestDrainStepRealStoresCommitLifecycleAccountingWithEffects(t *testing.T) {
 	forEachEngineStore(t, func(t *testing.T, harness *engineStoreHarness) {
 		runnable := engineStoreFilteredPlan(t, 10)

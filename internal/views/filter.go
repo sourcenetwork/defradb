@@ -168,8 +168,12 @@ func resolveFilterBinding(scope *filterScope, name string) (filterBinding, bool)
 }
 
 func (f compiledFilter) Match(document core.Doc) (bool, error) {
+	return f.MatchValue(document)
+}
+
+func (f compiledFilter) MatchValue(value any) (bool, error) {
 	if f == nil {
 		return true, nil
 	}
-	return connor.Match(map[connor.FilterKey]any(f), document)
+	return connor.Match(map[connor.FilterKey]any(f), value)
 }

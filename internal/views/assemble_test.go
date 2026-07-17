@@ -741,6 +741,235 @@ func TestAssembleRelationTraceCorruption(t *testing.T) {
 	}
 }
 
+func TestAssembleAggregateKeepsSelectedRelationFilterIndependent(t *testing.T) {
+	author, book, publisher, bookOutput, publisherOutput := relationAssemblyCollections()
+	author.Fields = append(author.Fields, client.CollectionFieldDescription{Name: "scores", Kind: client.FieldKind_INT_ARRAY})
+	visibleFilter := request.Filter{Conditions: map[string]any{
+		"title": map[string]any{connorEqual: "shown"},
+	}}
+	countFilter := request.Filter{Conditions: map[string]any{
+		"title": map[string]any{connorEqual: "counted"},
+	}}
+	query := request.Select{
+		Field: request.Field{Name: author.Name},
+		ChildSelect: request.ChildSelect{Fields: []request.Selection{
+			&request.Select{
+				Field:       request.Field{Name: "books", Alias: immutable.Some("visible")},
+				ChildSelect: request.ChildSelect{Fields: []request.Selection{&request.Field{Name: "title"}}},
+				Filterable:  request.Filterable{Filter: immutable.Some(visibleFilter)},
+			},
+			&request.Aggregate{
+				Field: request.Field{Name: request.CountFieldName, Alias: immutable.Some("total")},
+				Targets: []*request.AggregateTarget{
+					{HostName: "books", Filterable: request.Filterable{Filter: immutable.Some(countFilter)}},
+					{HostName: "scores"},
+				},
+			},
+		}},
+	}
+	view := relationAssemblyView(query, []client.CollectionFieldDescription{
+		{Name: request.DocIDFieldName, Kind: client.FieldKind_DocID},
+		{Name: "visible", Kind: client.NewCollectionKind(bookOutput.CollectionID, true)},
+		{Name: "total", Kind: client.FieldKind_INT},
+	})
+	plan := compileRelationAssemblyPlan(t, view, author, book, publisher, bookOutput, publisherOutput)
+	state := newAssemblyStateStore()
+	stepAssemblyRole(t, plan, state, "root", versionedAssemblyEntry(
+		1,
+		author.VersionID,
+		"author",
+		"Ada",
+		nil,
+		[]int64{7, 8, 9},
+	))
+	children := []dataflow.Entry{
+		versionedAssemblyEntry(30, book.VersionID, "shown-later", nil, "author", "shown", nil, nil),
+		versionedAssemblyEntry(20, book.VersionID, "counted", nil, "author", "counted", nil, nil),
+		versionedAssemblyEntry(10, book.VersionID, "shown-first", nil, "author", "shown", nil, nil),
+	}
+	stepAssemblyRole(t, plan, state, "root/s0:5:books", children...)
+	stepAssemblyRole(t, plan, state, "root/a1:t0:5:books", children...)
+
+	outcome, err := plan.Assemble(context.Background(), []byte("author"), state)
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), outcome.DocShortID)
+	require.Equal(t, int(4), outcome.Row.Fields[2], "one independently filtered child plus three inline values")
+	visible, ok := outcome.Row.Fields[1].([]core.Doc)
+	require.True(t, ok)
+	firstVisibleID, ok := visible[0].Fields[core.DocIDFieldIndex].(string)
+	require.True(t, ok)
+	secondVisibleID, ok := visible[1].Fields[core.DocIDFieldIndex].(string)
+	require.True(t, ok)
+	require.Equal(
+		t,
+		[]string{"shown-first", "shown-later"},
+		[]string{firstVisibleID, secondVisibleID},
+		"the selected occurrence keeps its own filter and document-short-ID order",
+	)
+}
+
+func TestAssembleGroupedFoldsMembersAndDistinctNilKeys(t *testing.T) {
+	source := client.CollectionVersion{
+		Name: "Reading", VersionID: "reading-v1", CollectionID: "reading", IsActive: true,
+		Fields: []client.CollectionFieldDescription{
+			{Name: request.DocIDFieldName, Kind: client.FieldKind_DocID},
+			{Name: "category", Kind: client.FieldKind_NILLABLE_STRING},
+			{Name: "include", Kind: client.FieldKind_BOOL},
+			{Name: "score", Kind: client.FieldKind_INT},
+			{Name: "bonus", Kind: client.FieldKind_INT},
+			{Name: "label", Kind: client.FieldKind_STRING},
+		},
+	}
+	memberOutput := client.CollectionVersion{
+		Name: "ReadingMember", VersionID: "reading-member-v1", CollectionID: "reading-member", IsActive: true,
+		Fields: []client.CollectionFieldDescription{
+			{Name: request.DocIDFieldName, Kind: client.FieldKind_DocID},
+			{Name: "label", Kind: client.FieldKind_STRING},
+		},
+	}
+	rootFilter := request.Filter{Conditions: map[string]any{
+		request.FilterOpAnd: []any{
+			map[string]any{"include": map[string]any{connorEqual: true}},
+			map[string]any{request.AliasFieldName: map[string]any{
+				"total": map[string]any{"_gt": int64(5)},
+			}},
+		},
+	}}
+	memberFilter := request.Filter{Conditions: map[string]any{
+		"label": map[string]any{"_neq": "hidden"},
+	}}
+	countFilter := request.Filter{Conditions: map[string]any{
+		"label": map[string]any{"_neq": "skipcount"},
+	}}
+	groupTarget := func(field string) *request.AggregateTarget {
+		return &request.AggregateTarget{HostName: request.GroupFieldName, ChildName: immutable.Some(field)}
+	}
+	query := request.Select{
+		Field:      request.Field{Name: source.Name},
+		Groupable:  request.Groupable{GroupBy: immutable.Some(request.GroupBy{Fields: []string{"category"}})},
+		Filterable: request.Filterable{Filter: immutable.Some(rootFilter)},
+		ChildSelect: request.ChildSelect{Fields: []request.Selection{
+			&request.Select{
+				Field:       request.Field{Name: request.GroupFieldName, Alias: immutable.Some("members")},
+				ChildSelect: request.ChildSelect{Fields: []request.Selection{&request.Field{Name: "label"}}},
+				Filterable:  request.Filterable{Filter: immutable.Some(memberFilter)},
+			},
+			&request.Aggregate{
+				Field:   request.Field{Name: request.SumFieldName, Alias: immutable.Some("total")},
+				Targets: []*request.AggregateTarget{groupTarget("score"), groupTarget("bonus")},
+			},
+			&request.Aggregate{
+				Field:   request.Field{Name: request.AverageFieldName, Alias: immutable.Some("mean")},
+				Targets: []*request.AggregateTarget{groupTarget("score")},
+			},
+			&request.Aggregate{
+				Field:   request.Field{Name: request.MinFieldName, Alias: immutable.Some("minimum")},
+				Targets: []*request.AggregateTarget{groupTarget("score")},
+			},
+			&request.Aggregate{
+				Field:   request.Field{Name: request.MaxFieldName, Alias: immutable.Some("maximum")},
+				Targets: []*request.AggregateTarget{groupTarget("score")},
+			},
+			&request.Aggregate{
+				Field: request.Field{Name: request.CountFieldName, Alias: immutable.Some("counted")},
+				Targets: []*request.AggregateTarget{{
+					HostName:   request.GroupFieldName,
+					Filterable: request.Filterable{Filter: immutable.Some(countFilter)},
+				}},
+			},
+		}},
+	}
+	view := relationAssemblyView(query, []client.CollectionFieldDescription{
+		{Name: request.DocIDFieldName, Kind: client.FieldKind_DocID},
+		{Name: "category", Kind: client.FieldKind_NILLABLE_STRING},
+		{Name: "members", Kind: client.NewCollectionKind(memberOutput.CollectionID, true)},
+		{Name: "total", Kind: client.FieldKind_INT},
+		{Name: "mean", Kind: client.FieldKind_FLOAT64},
+		{Name: "minimum", Kind: client.FieldKind_INT},
+		{Name: "maximum", Kind: client.FieldKind_INT},
+		{Name: "counted", Kind: client.FieldKind_INT},
+	})
+	plan := compileRelationAssemblyPlan(t, view, source, memberOutput)
+	state := newAssemblyStateStore()
+	stepAssemblyRole(t, plan, state, "root",
+		versionedAssemblyEntry(30, source.VersionID, "nil-hidden", nil, true, int64(2), int64(1), "hidden"),
+		versionedAssemblyEntry(20, source.VersionID, "nil-excluded", nil, false, int64(100), int64(100), "excluded"),
+		versionedAssemblyEntry(25, source.VersionID, "nil-second", nil, true, int64(1), int64(0), "second"),
+		versionedAssemblyEntry(10, source.VersionID, "nil-first", nil, true, int64(4), int64(2), "first"),
+		versionedAssemblyEntry(40, source.VersionID, "empty", "", true, int64(6), int64(0), "hidden"),
+	)
+
+	groupKeys := map[string][]byte{}
+	for storedKey, entry := range state.entries {
+		if storedKey.trace == dataflow.TraceID("root.group") {
+			groupKeys[string(entry.DocID)] = []byte(storedKey.key)
+		}
+	}
+	nilKey := groupKeys["nil-first"]
+	emptyKey := groupKeys["empty"]
+	require.NotEqual(t, nilKey, emptyKey, "nil and empty-string group values must encode distinctly")
+
+	nilOutcome, err := plan.Assemble(context.Background(), nilKey, state)
+	require.NoError(t, err)
+	require.Zero(t, nilOutcome.DocShortID)
+	require.Nil(t, nilOutcome.Row.Fields[core.DocIDFieldIndex])
+	require.Nil(t, nilOutcome.Row.Fields[1])
+	require.Equal(t, int64(10), nilOutcome.Row.Fields[3])
+	require.InDelta(t, float64(7)/3, nilOutcome.Row.Fields[4], 0)
+	require.Equal(t, int64(1), nilOutcome.Row.Fields[5])
+	require.Equal(t, int64(4), nilOutcome.Row.Fields[6])
+	require.Equal(t, int(3), nilOutcome.Row.Fields[7])
+	members, ok := nilOutcome.Row.Fields[2].([]core.Doc)
+	require.True(t, ok)
+	firstMemberID, ok := members[0].Fields[core.DocIDFieldIndex].(string)
+	require.True(t, ok)
+	secondMemberID, ok := members[1].Fields[core.DocIDFieldIndex].(string)
+	require.True(t, ok)
+	require.Equal(t, []string{"nil-first", "nil-second"}, []string{firstMemberID, secondMemberID})
+
+	emptyOutcome, err := plan.Assemble(context.Background(), emptyKey, state)
+	require.NoError(t, err)
+	require.Equal(t, "", emptyOutcome.Row.Fields[1])
+	require.Equal(t, int64(6), emptyOutcome.Row.Fields[3])
+	require.Equal(t, float64(6), emptyOutcome.Row.Fields[4])
+	require.Equal(t, int(1), emptyOutcome.Row.Fields[7])
+	emptyMembers, ok := emptyOutcome.Row.Fields[2].([]core.Doc)
+	require.True(t, ok)
+	require.Empty(t, emptyMembers, "an independently filtered GROUP may be empty without deleting its group")
+}
+
+func TestAssembleGroupedEmptyFieldListUsesEmptyRowKey(t *testing.T) {
+	source := client.CollectionVersion{
+		Name: "Item", VersionID: "item-v1", CollectionID: "item", IsActive: true,
+		Fields: []client.CollectionFieldDescription{
+			{Name: request.DocIDFieldName, Kind: client.FieldKind_DocID},
+			{Name: "value", Kind: client.FieldKind_INT},
+		},
+	}
+	query := request.Select{
+		Field:     request.Field{Name: source.Name},
+		Groupable: request.Groupable{GroupBy: immutable.Some(request.GroupBy{Fields: []string{}})},
+		ChildSelect: request.ChildSelect{Fields: []request.Selection{&request.Aggregate{
+			Field:   request.Field{Name: request.CountFieldName, Alias: immutable.Some("counted")},
+			Targets: []*request.AggregateTarget{{HostName: request.GroupFieldName}},
+		}}},
+	}
+	view := relationAssemblyView(query, []client.CollectionFieldDescription{
+		{Name: request.DocIDFieldName, Kind: client.FieldKind_DocID},
+		{Name: "counted", Kind: client.FieldKind_INT},
+	})
+	plan := compileRelationAssemblyPlan(t, view, source)
+	state := newAssemblyStateStore()
+	stepAssemblyRole(t, plan, state, "root",
+		versionedAssemblyEntry(2, source.VersionID, "second", int64(2)),
+		versionedAssemblyEntry(1, source.VersionID, "first", int64(1)),
+	)
+
+	outcome, err := plan.Assemble(context.Background(), []byte{}, state)
+	require.NoError(t, err)
+	require.Equal(t, int(2), outcome.Row.Fields[1])
+}
+
 func relationAssemblyCollections() (
 	client.CollectionVersion,
 	client.CollectionVersion,

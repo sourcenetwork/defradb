@@ -387,44 +387,290 @@ func TestClassifyPermanentReasons(t *testing.T) {
 	}
 }
 
-func TestClassifyPhase9Reasons(t *testing.T) {
+func TestClassifyAcceptsPhase9Surface(t *testing.T) {
 	root, _, resolver := classifierCollections()
+	grouped := func(fields []string, selections ...request.Selection) client.QuerySource {
+		return sourceFor(request.Select{
+			Groupable:   request.Groupable{GroupBy: immutable.Some(request.GroupBy{Fields: fields})},
+			ChildSelect: request.ChildSelect{Fields: selections},
+		})
+	}
+	aggregate := func(name string, targets ...*request.AggregateTarget) *request.Aggregate {
+		return &request.Aggregate{Field: request.Field{Name: name}, Targets: targets}
+	}
+	selected := func(selections ...request.Selection) client.QuerySource {
+		return sourceFor(request.Select{ChildSelect: request.ChildSelect{Fields: selections}})
+	}
+
+	tests := map[string]client.QuerySource{
+		"single scalar group key": grouped([]string{"age"}, &request.Field{Name: "age"}),
+		"multiple scalar group keys": grouped(
+			[]string{"age", "title"},
+			&request.Field{Name: "age"},
+			&request.Field{Name: "title"},
+		),
+		"nillable scalar group key": grouped(
+			[]string{"nickname"},
+			&request.Field{Name: "nickname"},
+		),
+		"empty group key": grouped(nil, aggregate(
+			request.CountFieldName,
+			&request.AggregateTarget{HostName: request.GroupFieldName},
+		)),
+		"aliased group": grouped([]string{"age"}, &request.Select{
+			Field: request.Field{Name: request.GroupFieldName, Alias: immutable.Some("members")},
+			ChildSelect: request.ChildSelect{Fields: []request.Selection{
+				&request.Field{Name: "title"},
+			}},
+		}),
+		"all five aggregates": selected(
+			aggregate(request.CountFieldName, &request.AggregateTarget{HostName: "age"}),
+			aggregate(request.SumFieldName, &request.AggregateTarget{HostName: "age"}),
+			aggregate(request.AverageFieldName, &request.AggregateTarget{HostName: "age"}),
+			aggregate(request.MinFieldName, &request.AggregateTarget{HostName: "age"}),
+			aggregate(request.MaxFieldName, &request.AggregateTarget{HostName: "age"}),
+		),
+		"inline array aggregate": selected(
+			aggregate(request.SumFieldName, &request.AggregateTarget{HostName: "scores"}),
+		),
+		"inline contribution filter": selected(aggregate(request.CountFieldName, &request.AggregateTarget{
+			HostName: "scores",
+			Filterable: request.Filterable{Filter: immutable.Some(request.Filter{Conditions: map[string]any{
+				"_gt": 0,
+			}})},
+		})),
+		"related aggregate": selected(aggregate(request.SumFieldName, &request.AggregateTarget{
+			HostName:  "child",
+			ChildName: immutable.Some("score"),
+		})),
+		"grouped related aggregate": grouped([]string{"age"}, aggregate(request.SumFieldName, &request.AggregateTarget{
+			HostName:  "child",
+			ChildName: immutable.Some("score"),
+		})),
+		"own-field contribution filter": selected(aggregate(request.CountFieldName, &request.AggregateTarget{
+			HostName: "child",
+			Filterable: request.Filterable{Filter: immutable.Some(request.Filter{Conditions: map[string]any{
+				"name": map[string]any{"_eq": "target"},
+			}})},
+		})),
+		"multiple aggregate targets": selected(aggregate(
+			request.SumFieldName,
+			&request.AggregateTarget{HostName: "age"},
+			&request.AggregateTarget{HostName: "child", ChildName: immutable.Some("score")},
+		)),
+		"selected relation beside aggregate": selected(
+			&request.Select{
+				Field: request.Field{Name: "child"},
+				ChildSelect: request.ChildSelect{Fields: []request.Selection{
+					&request.Field{Name: "name"},
+				}},
+			},
+			aggregate(request.CountFieldName, &request.AggregateTarget{HostName: "child"}),
+		),
+		"root local filter beside aggregate": sourceFor(request.Select{
+			Filterable: request.Filterable{Filter: immutable.Some(request.Filter{Conditions: map[string]any{
+				"title": map[string]any{"_eq": "target"},
+			}})},
+			ChildSelect: request.ChildSelect{Fields: []request.Selection{
+				aggregate(request.CountFieldName, &request.AggregateTarget{HostName: "child"}),
+			}},
+		}),
+		"grouped relation filter": sourceFor(request.Select{
+			Groupable: request.Groupable{GroupBy: immutable.Some(request.GroupBy{Fields: []string{"age"}})},
+			Filterable: request.Filterable{Filter: immutable.Some(request.Filter{Conditions: map[string]any{
+				"child": map[string]any{"name": map[string]any{"_eq": "target"}},
+			}})},
+			ChildSelect: request.ChildSelect{Fields: []request.Selection{
+				&request.Field{Name: "age"},
+			}},
+		}),
+		"aggregate alias filter": sourceFor(request.Select{
+			Filterable: request.Filterable{Filter: immutable.Some(request.Filter{Conditions: map[string]any{
+				request.AliasFieldName: map[string]any{
+					"total": map[string]any{"_gt": 0},
+				},
+			}})},
+			ChildSelect: request.ChildSelect{Fields: []request.Selection{
+				&request.Aggregate{
+					Field:   request.Field{Name: request.SumFieldName, Alias: immutable.Some("total")},
+					Targets: []*request.AggregateTarget{{HostName: "age"}},
+				},
+			}},
+		}),
+	}
+
+	for name, source := range tests {
+		t.Run(name, func(t *testing.T) {
+			require.NoError(t, Classify(source, root, resolver, nil))
+		})
+	}
+}
+
+func TestClassifyAcceptsAggregateAliasWithoutRelationTraversal(t *testing.T) {
+	root, child, _ := classifierCollections()
+	child.Policy = immutable.Some(client.PolicyDescription{ID: "policy"})
+	source := sourceFor(request.Select{
+		Filterable: request.Filterable{Filter: immutable.Some(request.Filter{Conditions: map[string]any{
+			request.AliasFieldName: map[string]any{
+				"child": map[string]any{"_gt": 0},
+			},
+		}})},
+		ChildSelect: request.ChildSelect{Fields: []request.Selection{
+			&request.Aggregate{
+				Field:   request.Field{Name: request.SumFieldName, Alias: immutable.Some("child")},
+				Targets: []*request.AggregateTarget{{HostName: "age"}},
+			},
+		}},
+	})
+
+	require.NoError(t, Classify(source, root, collectionResolver(root, child, classifierGrandCollection()), nil))
+}
+
+func TestClassifyPhase9ResidualReasons(t *testing.T) {
+	root, _, resolver := classifierCollections()
+	order := immutable.Some(request.OrderBy{})
+	limit := immutable.Some(uint64(1))
+	offset := immutable.Some(uint64(1))
 	tests := []struct {
 		name   string
 		source client.QuerySource
 		code   ReasonCode
+		path   []string
 	}{
 		{
-			name: "group by",
-			source: sourceFor(request.Select{
-				Groupable: request.Groupable{GroupBy: immutable.Some(request.GroupBy{})},
+			name: "nested group by",
+			source: sourceFor(request.Select{ChildSelect: request.ChildSelect{Fields: []request.Selection{
+				&request.Select{
+					Field:     request.Field{Name: "child"},
+					Groupable: request.Groupable{GroupBy: immutable.Some(request.GroupBy{Fields: []string{"name"}})},
+				},
+			}}}),
+			code: ReasonViewGroupByPhase3,
+			path: []string{"child", "groupBy"},
+		},
+		{
+			name: "aggregate target group by",
+			source: aggregateSource(&request.AggregateTarget{
+				HostName:  "child",
+				Groupable: request.Groupable{GroupBy: immutable.Some(request.GroupBy{Fields: []string{"name"}})},
 			}),
 			code: ReasonViewGroupByPhase3,
+			path: []string{request.CountFieldName, "child", "groupBy"},
 		},
 		{
-			name:   "aggregate",
-			source: aggregateSource(&request.AggregateTarget{HostName: "age"}),
-			code:   ReasonViewAggregatePhase3,
+			name: "relation group key",
+			source: sourceFor(request.Select{
+				Groupable: request.Groupable{GroupBy: immutable.Some(request.GroupBy{Fields: []string{"child"}})},
+			}),
+			code: ReasonViewGroupedRelation,
+			path: []string{"groupBy", "child"},
 		},
 		{
-			name: "group array",
+			name: "group outside root grouping",
 			source: sourceFor(request.Select{ChildSelect: request.ChildSelect{Fields: []request.Selection{
 				&request.Select{Field: request.Field{Name: request.GroupFieldName}},
 			}}}),
 			code: ReasonViewAggregatePhase3,
+			path: []string{request.GroupFieldName},
+		},
+		{
+			name: "aggregate nested inside group",
+			source: sourceFor(request.Select{
+				Groupable: request.Groupable{GroupBy: immutable.Some(request.GroupBy{Fields: []string{"age"}})},
+				ChildSelect: request.ChildSelect{Fields: []request.Selection{
+					&request.Select{
+						Field: request.Field{Name: request.GroupFieldName},
+						ChildSelect: request.ChildSelect{Fields: []request.Selection{
+							&request.Aggregate{Field: request.Field{Name: request.CountFieldName}},
+						}},
+					},
+				}},
+			}),
+			code: ReasonViewAggregatePhase3,
+			path: []string{request.GroupFieldName, request.CountFieldName},
+		},
+		{
+			name: "group aggregate target outside root grouping",
+			source: aggregateSource(&request.AggregateTarget{
+				HostName: request.GroupFieldName,
+			}),
+			code: ReasonViewAggregatePhase3,
+			path: []string{request.CountFieldName, request.GroupFieldName},
+		},
+		{
+			name: "grouped relation selection",
+			source: sourceFor(request.Select{
+				Groupable: request.Groupable{GroupBy: immutable.Some(request.GroupBy{Fields: []string{"age"}})},
+				ChildSelect: request.ChildSelect{Fields: []request.Selection{
+					&request.Select{Field: request.Field{Name: "child"}},
+				}},
+			}),
+			code: ReasonViewGroupedRelation,
+			path: []string{"child"},
+		},
+		{
+			name: "grouped group member relation selection",
+			source: sourceFor(request.Select{
+				Groupable: request.Groupable{GroupBy: immutable.Some(request.GroupBy{Fields: []string{"age"}})},
+				ChildSelect: request.ChildSelect{Fields: []request.Selection{
+					&request.Select{
+						Field: request.Field{Name: request.GroupFieldName},
+						ChildSelect: request.ChildSelect{Fields: []request.Selection{
+							&request.Select{Field: request.Field{Name: "child"}},
+						}},
+					},
+				}},
+			}),
+			code: ReasonViewGroupedRelation,
+			path: []string{request.GroupFieldName, "child"},
+		},
+		{
+			name:   "aggregate target order",
+			source: aggregateSource(&request.AggregateTarget{HostName: "child", Orderable: request.Orderable{OrderBy: order}}),
+			code:   ReasonViewAggregateTargetOrder,
+			path:   []string{request.CountFieldName, "child", "order"},
+		},
+		{
+			name: "aggregate target limit",
+			source: aggregateSource(&request.AggregateTarget{
+				HostName:  "child",
+				Limitable: request.Limitable{Limit: limit},
+			}),
+			code: ReasonViewAggregateTargetLimit,
+			path: []string{request.CountFieldName, "child", "limit"},
+		},
+		{
+			name: "aggregate target offset",
+			source: aggregateSource(&request.AggregateTarget{
+				HostName:   "child",
+				Offsetable: request.Offsetable{Offset: offset},
+			}),
+			code: ReasonViewAggregateTargetOffset,
+			path: []string{request.CountFieldName, "child", "offset"},
+		},
+		{
+			name: "aggregate contribution relation filter",
+			source: aggregateSource(&request.AggregateTarget{
+				HostName: "child",
+				Filterable: request.Filterable{Filter: immutable.Some(request.Filter{Conditions: map[string]any{
+					"grand": map[string]any{"name": map[string]any{"_eq": "target"}},
+				}})},
+			}),
+			code: ReasonViewAggregateRelationFilter,
+			path: []string{request.CountFieldName, "child", "filter", "grand"},
 		},
 	}
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			requireReason(t, Classify(test.source, root, resolver, nil), test.code)
+			requireReasonPath(t, Classify(test.source, root, resolver, nil), test.code, test.path)
 		})
 	}
 }
 
 func TestClassifyAcceptsAliasedRelationFilters(t *testing.T) {
 	root, child, _ := classifierCollections()
-	root.Fields[2].Name = "zchild"
+	root.Fields[4].Name = "zchild"
 	baseResolver := collectionResolver(root, child, classifierGrandCollection())
 	resolved := 0
 	resolver := func(
@@ -558,6 +804,7 @@ func TestClassifyPermanentFindingsOutrankTemporaryFindings(t *testing.T) {
 		Targets: []*request.AggregateTarget{{
 			HostName:  "child",
 			Limitable: request.Limitable{Limit: immutable.Some(uint64(1))},
+			Groupable: request.Groupable{GroupBy: immutable.Some(request.GroupBy{})},
 		}},
 	}}
 	requireReason(t, Classify(source, root, resolver, nil), ReasonViewAggregateTargetLimit)
@@ -674,6 +921,8 @@ func classifierCollections() (client.CollectionVersion, client.CollectionVersion
 		Fields: []client.CollectionFieldDescription{
 			{Name: "title", Kind: client.FieldKind_STRING},
 			{Name: "age", Kind: client.FieldKind_INT},
+			{Name: "nickname", Kind: client.FieldKind_NILLABLE_STRING},
+			{Name: "scores", Kind: client.FieldKind_INT_ARRAY},
 			{Name: "child", Kind: client.NewCollectionKind("child", false)},
 			{Name: "other", Kind: client.NewCollectionKind("child", false)},
 		},
@@ -683,6 +932,7 @@ func classifierCollections() (client.CollectionVersion, client.CollectionVersion
 		CollectionID: "child",
 		Fields: []client.CollectionFieldDescription{
 			{Name: "name", Kind: client.FieldKind_STRING},
+			{Name: "score", Kind: client.FieldKind_INT},
 			{Name: "grand", Kind: client.NewCollectionKind("grand", false)},
 		},
 	}
@@ -726,4 +976,12 @@ func requireReason(t *testing.T, err error, expected ReasonCode) {
 	actual, ok := Reason(err)
 	require.True(t, ok)
 	require.Equal(t, expected, actual)
+}
+
+func requireReasonPath(t *testing.T, err error, expected ReasonCode, expectedPath []string) {
+	t.Helper()
+	requireReason(t, err, expected)
+	var unsupported *UnsupportedError
+	require.ErrorAs(t, err, &unsupported)
+	require.Equal(t, expectedPath, unsupported.Path)
 }

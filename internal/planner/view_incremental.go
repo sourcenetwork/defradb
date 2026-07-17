@@ -42,8 +42,8 @@ type incrementalViewRow struct {
 
 // incrementalViewFetcher buffers a complete stored root view before yielding.
 // The buffer prevents a corrupt or evaluation-error outcome from leaking a
-// partial result and restores root document-short-ID order before outer nodes
-// apply user ordering and windows.
+// partial result. Document rows are restored to document-short-ID order;
+// grouped rows retain datastore key order.
 type incrementalViewFetcher struct {
 	docMapper
 	documentIterator
@@ -52,6 +52,7 @@ type incrementalViewFetcher struct {
 	def         client.CollectionVersion
 	viewShortID uint32
 	epoch       uint64
+	grouped     bool
 	rows        []incrementalViewRow
 	next        int
 }
@@ -121,6 +122,7 @@ func (p *Planner) newIncrementalViewFetcher(
 		return nil, false, nil
 	}
 
+	grouped := def.Query.HasValue() && def.Query.Value().Query.GroupBy.HasValue()
 	mapping, err := p.incrementalViewMapping(def)
 	if err != nil {
 		return nil, false, err
@@ -130,6 +132,7 @@ func (p *Planner) newIncrementalViewFetcher(
 		def:         def,
 		viewShortID: viewShortID,
 		epoch:       epoch,
+		grouped:     grouped,
 		docMapper:   docMapper{mapping},
 	}, true, nil
 }
@@ -191,8 +194,10 @@ func (n *incrementalViewFetcher) readRows() (_ []incrementalViewRow, err error) 
 	rows := make([]incrementalViewRow, 0, len(rawRows))
 	for _, raw := range rawRows {
 		key, keyErr := keys.DecodeViewRowKey(raw.key)
+		emptyKeyAllowed := n.grouped && len(n.def.Query.Value().Query.GroupBy.Value().Fields) == 0
 		if keyErr != nil || key.ViewShortID != n.viewShortID || key.Epoch != n.epoch ||
-			len(key.RowKey) == 0 || !utf8.Valid(key.RowKey) || !bytes.Equal(key.Bytes(), raw.key) {
+			(len(key.RowKey) == 0 && !emptyKeyAllowed) ||
+			(!n.grouped && !utf8.Valid(key.RowKey)) || !bytes.Equal(key.Bytes(), raw.key) {
 			return nil, fmt.Errorf("invalid incremental view row key %q", raw.key)
 		}
 		outcome, decodeErr := views.DecodeRowOutcomeStrict(raw.value)
@@ -202,7 +207,10 @@ func (n *incrementalViewFetcher) readRows() (_ []incrementalViewRow, err error) 
 		if outcome.EvaluationError != nil || outcome.Row == nil {
 			return nil, fmt.Errorf("incremental view row %q does not contain a row", raw.key)
 		}
-		if outcome.DocShortID == 0 {
+		if n.grouped && outcome.DocShortID != 0 {
+			return nil, fmt.Errorf("incremental grouped view row %q has a document short ID", raw.key)
+		}
+		if !n.grouped && outcome.DocShortID == 0 {
 			return nil, fmt.Errorf("incremental view row %q has a zero document short ID", raw.key)
 		}
 		if len(outcome.Row.Fields) != len(n.def.Fields) {
@@ -222,16 +230,20 @@ func (n *incrementalViewFetcher) readRows() (_ []incrementalViewRow, err error) 
 			)
 		}
 
-		outcome.Row.SetID(string(key.RowKey))
+		if !n.grouped {
+			outcome.Row.SetID(string(key.RowKey))
+		}
 		rows = append(rows, incrementalViewRow{docShortID: outcome.DocShortID, doc: *outcome.Row})
 	}
 
-	sort.SliceStable(rows, func(i, j int) bool {
-		return rows[i].docShortID < rows[j].docShortID
-	})
-	for i := 1; i < len(rows); i++ {
-		if rows[i-1].docShortID == rows[i].docShortID {
-			return nil, fmt.Errorf("incremental view contains duplicate document short ID %d", rows[i].docShortID)
+	if !n.grouped {
+		sort.SliceStable(rows, func(i, j int) bool {
+			return rows[i].docShortID < rows[j].docShortID
+		})
+		for i := 1; i < len(rows); i++ {
+			if rows[i-1].docShortID == rows[i].docShortID {
+				return nil, fmt.Errorf("incremental view contains duplicate document short ID %d", rows[i].docShortID)
+			}
 		}
 	}
 	return rows, nil

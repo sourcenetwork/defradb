@@ -497,28 +497,6 @@ resources:
 			`,
 			reason: "view_source_policy",
 		},
-		{
-			name:  "group by",
-			setup: []any{&action.AddCollection{SDL: `type User { age: Int }`}},
-			query: `User(groupBy: [age]) { age }`,
-			sdl: `
-				type UserView @materialized(if: true) @materialized(incremental: true) {
-					age: Int
-				}
-			`,
-			reason: "view_group_by_phase3",
-		},
-		{
-			name:  "aggregate",
-			setup: []any{&action.AddCollection{SDL: `type User { scores: [Int!] }`}},
-			query: `User { total: SUM(scores: {}) }`,
-			sdl: `
-				type UserView @materialized(if: true) @materialized(incremental: true) {
-					total: Int
-				}
-			`,
-			reason: "view_aggregate_phase3",
-		},
 	}
 
 	for _, test := range tests {

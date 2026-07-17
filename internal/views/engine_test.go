@@ -26,6 +26,8 @@ import (
 	"github.com/sourcenetwork/defradb/internal/core"
 	"github.com/sourcenetwork/defradb/internal/dataflow"
 	"github.com/sourcenetwork/defradb/internal/keys"
+	"github.com/sourcenetwork/defradb/internal/query/semantics"
+	"github.com/sourcenetwork/immutable"
 )
 
 type engineDocRef struct {
@@ -1096,6 +1098,218 @@ func TestDrainStepEvaluationErrorAccounting(t *testing.T) {
 	})
 }
 
+func TestDrainStepAggregateFoldErrorRecovery(t *testing.T) {
+	const viewShortID uint32 = 10
+	reader := newEngineMemoryReader()
+	source := compilerSource()
+	source.Fields = append(source.Fields, client.CollectionFieldDescription{
+		Name: "scores", Kind: client.FieldKind_INT_ARRAY,
+	})
+	query := request.Select{
+		Field: request.Field{Name: source.Name},
+		ChildSelect: request.ChildSelect{Fields: []request.Selection{
+			&request.Field{Name: "name"},
+			&request.Aggregate{
+				Field:   request.Field{Name: request.SumFieldName, Alias: immutable.Some("total")},
+				Targets: []*request.AggregateTarget{{HostName: "scores"}},
+			},
+		}},
+	}
+	view := compilerView(query)
+	view.Fields = []client.CollectionFieldDescription{
+		{Name: request.DocIDFieldName, Kind: client.FieldKind_DocID},
+		{Name: "name", Kind: client.FieldKind_STRING},
+		{Name: "total", Kind: client.FieldKind_INT},
+	}
+	plan, err := Compile(view, map[string]client.CollectionVersion{source.Name: source}, nil)
+	require.NoError(t, err)
+	require.NoError(t, plan.BindSourceShortIDs(map[string]uint32{source.CollectionID: 7}))
+	runnable := RunnablePlan{ViewShortID: viewShortID, Epoch: 1, Plan: plan}
+	state := engineViewState(runnable, 0, 0)
+	enginePutViewState(t, reader, viewShortID, state)
+	runnable.State = &state
+
+	document := engineDocument("doc-1", "Ada", "ignored")
+	document.Fields = append(document.Fields, []int64{1, 2, 3})
+	record, err := EncodeTraceRecord(TraceRecord{
+		DocID: []byte("doc-1"), Row: plan.Roles[rootSourceID].project(document),
+	})
+	require.NoError(t, err)
+	traceKey := keys.NewViewTraceKey(
+		viewShortID, 1, []byte(rootBaseTraceID), []byte("doc-1"), 1,
+	).Bytes()
+	reader.values[string(traceKey)] = record
+	workKey := keys.NewViewWorkKey(viewShortID, 1, keys.ViewWorkRow, []byte("doc-1")).Bytes()
+	enginePutRowWork(reader, runnable, "doc-1")
+	injected := errors.New("injected fold failure")
+	plan.fold = func(aggregateKind, []semantics.NumericSource) (any, bool, error) {
+		return nil, false, injected
+	}
+
+	toError, err := DrainStep(context.Background(), StepRequest{
+		Reader: reader, Mode: StepModeRowsOnly, Plans: []RunnablePlan{runnable},
+	})
+	require.NoError(t, err)
+	reader.apply(toError)
+	require.NotContains(t, reader.values, string(workKey))
+	updated := engineReadViewState(t, reader, viewShortID)
+	require.Equal(t, uint64(1), updated.EvaluationErrors)
+	rowKey := keys.NewViewRowKey(viewShortID, 1, []byte("doc-1")).Bytes()
+	outcome, err := DecodeRowOutcomeStrict(reader.values[string(rowKey)])
+	require.NoError(t, err)
+	require.Equal(t, &EvaluationError{
+		Code:    aggregateEvaluationErrorCode,
+		Path:    []string{"total"},
+		Details: map[string]any{"error": injected.Error()},
+	}, outcome.EvaluationError)
+
+	plan.fold = foldAggregate
+	runnable.State = &updated
+	enginePutRowWork(reader, runnable, "doc-1")
+	toRow, err := DrainStep(context.Background(), StepRequest{
+		Reader: reader, Mode: StepModeRowsOnly, Plans: []RunnablePlan{runnable},
+	})
+	require.NoError(t, err)
+	reader.apply(toRow)
+	require.NotContains(t, reader.values, string(workKey))
+	updated = engineReadViewState(t, reader, viewShortID)
+	require.Zero(t, updated.EvaluationErrors)
+	outcome, err = DecodeRowOutcomeStrict(reader.values[string(rowKey)])
+	require.NoError(t, err)
+	require.NotNil(t, outcome.Row)
+	require.Nil(t, outcome.EvaluationError)
+	require.Equal(t, int64(6), outcome.Row.Fields[2])
+}
+
+func TestDrainStepGroupedRootMovesQueueOldAndNewKeys(t *testing.T) {
+	runnable := engineGroupedRunnable(t, []string{"region"})
+	reader := newEngineMemoryReader()
+	ref := engineDocRef{collection: 7, document: 1}
+	docID := "doc-1"
+	rowWorkKey := func(group any) []byte {
+		rowKey, err := runnable.Plan.encodeGroupKey(engineGroupedDocument(docID, group))
+		require.NoError(t, err)
+		return keys.NewViewWorkKey(10, 1, keys.ViewWorkRow, rowKey).Bytes()
+	}
+	drain := func(sequence uint64) {
+		enginePutSingleDirty(t, reader, sequence, 1, docID)
+		engineDrainToQuiescence(t, reader, StepRequest{
+			Mode: StepModeTransitionsOnly, Plans: []RunnablePlan{runnable},
+		})
+	}
+	clear := func(groups ...any) {
+		for _, group := range groups {
+			delete(reader.values, string(rowWorkKey(group)))
+		}
+	}
+
+	reader.docs[ref] = engineGroupedDocument(docID, nil)
+	drain(1)
+	require.Contains(t, reader.values, string(rowWorkKey(nil)), "create queues the new nil group")
+	clear(nil)
+
+	reader.docs[ref] = engineGroupedDocument(docID, "west")
+	drain(2)
+	require.Contains(t, reader.values, string(rowWorkKey(nil)), "nil to value queues the old group")
+	require.Contains(t, reader.values, string(rowWorkKey("west")), "nil to value queues the new group")
+	clear(nil, "west")
+
+	reader.docs[ref] = engineGroupedDocument(docID, "east")
+	drain(3)
+	require.Contains(t, reader.values, string(rowWorkKey("west")), "value move queues the old group")
+	require.Contains(t, reader.values, string(rowWorkKey("east")), "value move queues the new group")
+	clear("west", "east")
+
+	delete(reader.docs, ref)
+	drain(4)
+	require.Contains(t, reader.values, string(rowWorkKey("east")), "delete queues the removed group")
+}
+
+func TestDrainStepGroupedZeroFieldRowWorkID(t *testing.T) {
+	zeroField := engineGroupedRunnable(t, []string{})
+	zeroKey := keys.NewViewWorkKey(10, 1, keys.ViewWorkRow, []byte{}).Bytes()
+	transitionReader := newEngineMemoryReader()
+	transitionReader.docs[engineDocRef{collection: 7, document: 1}] = engineGroupedDocument("doc-1", "ignored")
+	enginePutSingleDirty(t, transitionReader, 1, 1, "doc-1")
+	queued, err := DrainStep(context.Background(), StepRequest{
+		Reader: transitionReader, Mode: StepModeTransitionsOnly, Plans: []RunnablePlan{zeroField},
+		Budget: StepBudget{MaxEntries: 1},
+	})
+	require.NoError(t, err)
+	require.True(t, engineHasPut(queued, zeroKey), "the zero-field group queues its explicit empty row ID")
+
+	reader := newEngineMemoryReader()
+	reader.values[string(zeroKey)] = []byte{}
+
+	result, err := DrainStep(context.Background(), StepRequest{
+		Reader: reader, Mode: StepModeRowsOnly, Plans: []RunnablePlan{zeroField},
+	})
+	require.NoError(t, err)
+	require.True(t, engineMutationDeletes(result, zeroKey))
+
+	for name, runnable := range map[string]RunnablePlan{
+		"ungrouped":          engineRunnablePlan(t, 10),
+		"grouped with field": engineGroupedRunnable(t, []string{"region"}),
+	} {
+		t.Run(name, func(t *testing.T) {
+			invalidReader := newEngineMemoryReader()
+			invalidReader.values[string(zeroKey)] = []byte{}
+			invalid, err := DrainStep(context.Background(), StepRequest{
+				Reader: invalidReader, Mode: StepModeRowsOnly, Plans: []RunnablePlan{runnable},
+			})
+			require.ErrorIs(t, err, ErrCorruptViewState)
+			require.Empty(t, invalid.Mutations)
+		})
+	}
+}
+
+func TestDrainStepGroupedFKRepointQueuesOldAndNewGroups(t *testing.T) {
+	view, sources, parent, child, _ := relationCompilerFixture(true)
+	plan, err := Compile(view, sources, nil)
+	require.NoError(t, err)
+	require.NoError(t, plan.BindSourceShortIDs(map[string]uint32{
+		parent.CollectionID: 7,
+		child.CollectionID:  8,
+	}))
+	plan.Grouped = true
+	plan.GroupFields = []groupField{{Name: "name", Kind: client.FieldKind_STRING, sourceIndex: 1}}
+	runnable := RunnablePlan{ViewShortID: 10, Epoch: 1, Plan: plan}
+	reader := newEngineMemoryReader()
+	enginePutRawTrace(t, reader, runnable, rootBaseTraceID, "old-parent", 1, "old-parent", core.DocFields{"old-parent", "old-group"})
+	enginePutRawTrace(t, reader, runnable, rootBaseTraceID, "new-parent", 2, "new-parent", core.DocFields{"new-parent", "new-group"})
+	ref := engineDocRef{collection: 8, document: 1}
+	reader.docs[ref] = core.Doc{
+		Fields: core.DocFields{"child", nil, "title", "old-parent"}, CollectionVersionID: child.VersionID,
+	}
+	enginePutDirty(t, reader, 1, 0, DirtyEntry{
+		CaptureGroupID: [16]byte{1}, GroupSize: 1,
+		CollectionShortID: 8, DocShortID: 1, DocID: []byte("child"),
+	})
+	engineDrainToQuiescence(t, reader, StepRequest{
+		Mode: StepModeTransitionsOnly, Plans: []RunnablePlan{runnable},
+	})
+	oldGroup, err := plan.encodeGroupKey(core.Doc{Fields: core.DocFields{nil, "old-group"}})
+	require.NoError(t, err)
+	newGroup, err := plan.encodeGroupKey(core.Doc{Fields: core.DocFields{nil, "new-group"}})
+	require.NoError(t, err)
+	delete(reader.values, string(keys.NewViewWorkKey(10, 1, keys.ViewWorkRow, oldGroup).Bytes()))
+
+	reader.docs[ref] = core.Doc{
+		Fields: core.DocFields{"child", nil, "title", "new-parent"}, CollectionVersionID: child.VersionID,
+	}
+	enginePutDirty(t, reader, 2, 0, DirtyEntry{
+		CaptureGroupID: [16]byte{2}, GroupSize: 1,
+		CollectionShortID: 8, DocShortID: 1, DocID: []byte("child"),
+	})
+	result, err := DrainStep(context.Background(), StepRequest{
+		Reader: reader, Mode: StepModeTransitionsOnly, Plans: []RunnablePlan{runnable},
+		Budget: StepBudget{MaxEntries: 1},
+	})
+	require.NoError(t, err)
+	require.True(t, engineHasPut(result, keys.NewViewWorkKey(10, 1, keys.ViewWorkRow, oldGroup).Bytes()))
+	require.True(t, engineHasPut(result, keys.NewViewWorkKey(10, 1, keys.ViewWorkRow, newGroup).Bytes()))
+}
+
 func TestDrainStepFKRepointQueuesOldAndNewRoots(t *testing.T) {
 	view, sources, parent, child, _ := relationCompilerFixture(true)
 	plan, err := Compile(view, sources, nil)
@@ -1147,11 +1361,36 @@ func TestCollectAffectedDeduplicatesSidesWithoutMergingRoles(t *testing.T) {
 		id: 2, source: "self-role-2",
 		hops: []affectedHop{{parent: rootSourceID, mode: affectedHopReverseScan, arrangementID: "two"}},
 	}
-	require.NoError(t, collectAffected(firstRole, entry, direct, tasks))
-	require.NoError(t, collectAffected(firstRole, entry, direct, tasks))
+	require.NoError(t, collectAffected(context.Background(), &Plan{}, nil, firstRole, entry, direct, tasks))
+	require.NoError(t, collectAffected(context.Background(), &Plan{}, nil, firstRole, entry, direct, tasks))
 	require.Len(t, tasks, 1, "old/new sides for one role coalesce")
-	require.NoError(t, collectAffected(secondRole, entry, direct, tasks))
+	require.NoError(t, collectAffected(context.Background(), &Plan{}, nil, secondRole, entry, direct, tasks))
 	require.Len(t, tasks, 2, "distinct self-relation roles retain distinct traversal rules")
+}
+
+func TestCollectAffectedGroupedDirectSkipsAbsentRoot(t *testing.T) {
+	reader := newEngineMemoryReader()
+	overlay := newStagedOverlay(reader)
+	state := traceStore{ctx: context.Background(), viewShortID: 10, epoch: 1, overlay: overlay}
+	plan := &Plan{
+		Grouped:     true,
+		GroupFields: []groupField{{Name: "group", Kind: client.FieldKind_STRING, sourceIndex: 1}},
+		Roles:       map[dataflow.SourceID]sourcePlan{rootSourceID: {baseID: rootBaseTraceID}},
+	}
+	rule := affectedRule{
+		id: 1, source: "child",
+		hops: []affectedHop{{parent: rootSourceID, mode: affectedHopDirectFK, fkIndex: 1}},
+	}
+	direct := map[string][]byte{}
+	tasks := map[affectedTaskKey]AffectedTask{}
+	err := collectAffected(
+		context.Background(), plan, state, rule,
+		dataflow.Entry{DocID: []byte("child"), Row: core.Doc{Fields: core.DocFields{"child", "missing-root"}}},
+		direct, tasks,
+	)
+	require.NoError(t, err)
+	require.Empty(t, direct)
+	require.Empty(t, tasks)
 }
 
 func TestPutAffectedWorkAcceptsExactReplayAndRejectsCollision(t *testing.T) {
@@ -1216,6 +1455,57 @@ func TestDrainStepAffectedContinuationMixedHopsCursorAndRowAreAtomic(t *testing.
 	require.Equal(t, 1, second.CompletedEntries)
 	require.True(t, engineMutationDeletes(second, workKey))
 }
+
+func TestDrainStepGroupedAffectedContinuationQueuesCurrentGroupAtomically(t *testing.T) {
+	for _, rootPresent := range []bool{true, false} {
+		name := "absent root"
+		if rootPresent {
+			name = "current root"
+		}
+		t.Run(name, func(t *testing.T) {
+			reader := newEngineMemoryReader()
+			runnable := engineGroupedAffectedRunnable()
+			workID, err := dirtyAffectedWorkID([16]byte{7}, 0)
+			require.NoError(t, err)
+			encoded, err := EncodeAffectedWork(AffectedWork{
+				OriginDocShortID: 77,
+				Tasks:            []AffectedTask{{RuleID: 1, Hop: 0, Seed: []byte("leaf")}},
+			})
+			require.NoError(t, err)
+			workKey := keys.NewViewWorkKey(10, 1, keys.ViewWorkContinuation, workID).Bytes()
+			reader.values[string(workKey)] = encoded
+			enginePutRawTrace(t, reader, runnable, "reverse", "leaf", 11, "mid", core.DocFields{"mid", "root"})
+			enginePutRawTrace(t, reader, runnable, "mid.base", "mid", 11, "mid", core.DocFields{"mid", "root"})
+			if rootPresent {
+				enginePutRawTrace(t, reader, runnable, rootBaseTraceID, "root", 1, "root", core.DocFields{"root", "group"})
+			}
+
+			first, err := DrainStep(context.Background(), StepRequest{
+				Reader: reader, Mode: StepModeContinuationsOnly, Plans: []RunnablePlan{runnable},
+				Budget: StepBudget{MaxEntries: 1},
+			})
+			require.NoError(t, err)
+			require.True(t, engineHasPut(first, workKey), "cursor advancement is committed with terminal row work")
+			rowWork := engineKeysWithPrefixResult(first, keys.NewViewWorkKindPrefix(10, 1, keys.ViewWorkRow).Bytes())
+			if rootPresent {
+				groupKey, err := runnable.Plan.encodeGroupKey(core.Doc{Fields: core.DocFields{nil, "group"}})
+				require.NoError(t, err)
+				require.Equal(t, []string{string(keys.NewViewWorkKey(10, 1, keys.ViewWorkRow, groupKey).Bytes())}, rowWork)
+			} else {
+				require.Empty(t, rowWork, "an absent current root queues no grouped row")
+			}
+			reader.apply(first)
+
+			second, err := DrainStep(context.Background(), StepRequest{
+				Reader: reader, Mode: StepModeContinuationsOnly, Plans: []RunnablePlan{runnable},
+				Budget: StepBudget{MaxEntries: 1},
+			})
+			require.NoError(t, err)
+			require.True(t, engineMutationDeletes(second, workKey))
+		})
+	}
+}
+
 func TestDrainStepAffectedContinuationNestedReverseDeadBranchResumesOneEventAtATime(t *testing.T) {
 	reader := newEngineMemoryReader()
 	runnable := engineTwoReverseRunnable()
@@ -1336,6 +1626,13 @@ func engineAffectedRunnable() RunnablePlan {
 	return RunnablePlan{ViewShortID: 10, Epoch: 1, Plan: plan}
 }
 
+func engineGroupedAffectedRunnable() RunnablePlan {
+	runnable := engineAffectedRunnable()
+	runnable.Plan.Grouped = true
+	runnable.Plan.GroupFields = []groupField{{Name: "group", Kind: client.FieldKind_STRING, sourceIndex: 1}}
+	return runnable
+}
+
 func engineTwoReverseRunnable() RunnablePlan {
 	runnable := engineAffectedRunnable()
 	rule := runnable.Plan.rules[1]
@@ -1373,6 +1670,30 @@ func engineRunnablePlan(t *testing.T, viewShortID uint32) RunnablePlan {
 	require.NoError(t, err)
 	require.NoError(t, plan.BindSourceShortIDs(map[string]uint32{source.CollectionID: 7}))
 	return RunnablePlan{ViewShortID: viewShortID, Epoch: 1, Plan: plan}
+}
+
+func engineGroupedRunnable(t *testing.T, groupFields []string) RunnablePlan {
+	t.Helper()
+	source := compilerSource()
+	source.Fields = append(source.Fields,
+		client.CollectionFieldDescription{Name: "region", Kind: client.FieldKind_NILLABLE_STRING},
+	)
+	query := request.Select{
+		Field: request.Field{Name: source.Name},
+		ChildSelect: request.ChildSelect{Fields: []request.Selection{
+			&request.Field{Name: "region"},
+		}},
+		Groupable: request.Groupable{GroupBy: immutable.Some(request.GroupBy{Fields: groupFields})},
+	}
+	view := compilerView(query)
+	view.Fields = []client.CollectionFieldDescription{
+		{Name: request.DocIDFieldName, Kind: client.FieldKind_DocID},
+		{Name: "region", Kind: client.FieldKind_NILLABLE_STRING},
+	}
+	plan, err := Compile(view, map[string]client.CollectionVersion{source.Name: source}, nil)
+	require.NoError(t, err)
+	require.NoError(t, plan.BindSourceShortIDs(map[string]uint32{source.CollectionID: 7}))
+	return RunnablePlan{ViewShortID: 10, Epoch: 1, Plan: plan}
 }
 
 func engineViewState(runnable RunnablePlan, evaluationErrors, stepCount uint64) ViewState {
@@ -1447,6 +1768,13 @@ func engineSetFilterError(runnable RunnablePlan) {
 func engineDocument(docID, name, untouched string) core.Doc {
 	return core.Doc{
 		Fields:              core.DocFields{docID, nil, int64(0), name, nil, untouched},
+		CollectionVersionID: "root-v1",
+	}
+}
+
+func engineGroupedDocument(docID string, group any) core.Doc {
+	return core.Doc{
+		Fields:              core.DocFields{docID, nil, int64(0), nil, nil, nil, group},
 		CollectionVersionID: "root-v1",
 	}
 }

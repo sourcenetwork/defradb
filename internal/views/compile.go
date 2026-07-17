@@ -12,6 +12,7 @@ package views
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -23,6 +24,8 @@ import (
 	"github.com/sourcenetwork/defradb/client/request"
 	"github.com/sourcenetwork/defradb/internal/core"
 	"github.com/sourcenetwork/defradb/internal/dataflow"
+	"github.com/sourcenetwork/defradb/internal/keys"
+	"github.com/sourcenetwork/defradb/internal/query/semantics"
 	"github.com/sourcenetwork/immutable"
 )
 
@@ -39,6 +42,12 @@ const (
 	rootProjectNodeID dataflow.NodeID  = "root.project"
 	rootBaseNodeID    dataflow.NodeID  = "root.base"
 	rootBaseTraceID   dataflow.TraceID = "root.base"
+)
+
+const (
+	rootGroupKeyNodeID     dataflow.NodeID  = "root.group.key"
+	rootGroupArrangeNodeID dataflow.NodeID  = "root.group.arrange"
+	rootGroupTraceID       dataflow.TraceID = "root.group"
 )
 
 // MigrationIdentity identifies one migration edge that can affect a source row.
@@ -61,12 +70,65 @@ type Plan struct {
 	rules               map[affectedRuleID]affectedRule
 	sourceCollectionIDs []string
 	view                client.CollectionVersion
+	groupTraceID        dataflow.TraceID
+	fold                aggregateFoldFunc
 }
 
 type groupField struct {
-	Name string
-	Kind client.FieldKind
+	Name               string
+	Kind               client.FieldKind
+	sourceIndex        int
+	destinationIndexes []int
 }
+
+type aggregateKind uint8
+
+const (
+	aggregateCount aggregateKind = iota + 1
+	aggregateSum
+	aggregateAverage
+	aggregateMin
+	aggregateMax
+)
+
+type aggregateTargetMode uint8
+
+const (
+	aggregateTargetField aggregateTargetMode = iota + 1
+	aggregateTargetRelation
+	aggregateTargetGroup
+)
+
+type aggregateTarget struct {
+	mode              aggregateTargetMode
+	edge              relationEdgeID
+	hostIndex         int
+	valueIndex        int
+	matcher           compiledFilter
+	accumulator       semantics.AccumulatorKind
+	result            semantics.ResultKind
+	integerViaFloat64 bool
+}
+
+type aggregateProjection struct {
+	kind               aggregateKind
+	name               string
+	responseName       string
+	evalIndex          int
+	destinationIndexes []int
+	targets            []aggregateTarget
+	matcher            compiledFilter
+}
+
+type groupProjection struct {
+	responseName       string
+	destinationIndexes []int
+	outputSchema       client.CollectionVersion
+	output             []fieldAssignment
+	matcher            compiledFilter
+}
+
+type aggregateFoldFunc func(aggregateKind, []semantics.NumericSource) (value any, empty bool, err error)
 
 type relationEdgeID string
 
@@ -134,6 +196,8 @@ type sourcePlan struct {
 	aliases      map[string]string
 	filter       immutable.Option[request.Filter]
 	matcher      compiledFilter
+	aggregates   []aggregateProjection
+	groups       []groupProjection
 
 	children     []relationEdgeID
 	evalWidth    int
@@ -153,9 +217,6 @@ func Compile(
 	query := view.Query.Value().Query
 	if query.Name == "" {
 		return nil, fmt.Errorf("compile view %q: missing root source name", view.Name)
-	}
-	if query.GroupBy.HasValue() {
-		return nil, fmt.Errorf("compile view %q: groupBy remains unsupported", view.Name)
 	}
 	root, err := resolveRootSource(query.Name, sources)
 	if err != nil {
@@ -189,21 +250,27 @@ func Compile(
 		Circuit:             circuit,
 		Roles:               compiler.roles,
 		ByCollection:        make(map[uint32][]dataflow.SourceID),
+		Grouped:             len(compiler.groupFields) > 0 || query.GroupBy.HasValue(),
+		GroupFields:         compiler.groupFields,
 		Fingerprint:         fingerprint,
 		edges:               compiler.edges,
 		rules:               rules,
 		sourceCollectionIDs: collectionIDs,
 		view:                view,
+		groupTraceID:        rootGroupTraceID,
+		fold:                foldAggregate,
 	}, nil
 }
 
 type relationCompiler struct {
-	view       client.CollectionVersion
-	sources    []client.CollectionVersion
-	roles      map[dataflow.SourceID]sourcePlan
-	edges      map[relationEdgeID]relationEdge
-	parentEdge map[dataflow.SourceID]relationEdgeID
-	selected   map[dataflow.SourceID]map[int]struct{}
+	view        client.CollectionVersion
+	sources     []client.CollectionVersion
+	roles       map[dataflow.SourceID]sourcePlan
+	edges       map[relationEdgeID]relationEdge
+	parentEdge  map[dataflow.SourceID]relationEdgeID
+	selected    map[dataflow.SourceID]map[int]struct{}
+	groupFields []groupField
+	grouped     bool
 }
 
 func canonicalDefinitions(sources map[string]client.CollectionVersion) []client.CollectionVersion {
@@ -267,7 +334,12 @@ func (c *relationCompiler) compileRole(
 		return nil
 	}
 	if selection.GroupBy.HasValue() {
-		return fmt.Errorf("role %q: groupBy remains unsupported", roleID)
+		if roleID != rootSourceID {
+			return fmt.Errorf("role %q: nested groupBy remains unsupported", roleID)
+		}
+		if err := c.compileGroupBy(selection, indexes); err != nil {
+			return err
+		}
 	}
 	for ordinal, item := range selection.Fields {
 		switch typed := item.(type) {
@@ -286,31 +358,722 @@ func (c *relationCompiler) compileRole(
 			if typed == nil {
 				return fmt.Errorf("role %q: nil relation selection", roleID)
 			}
-			if err := c.compileSelectedRelation(roleID, ordinal, typed, indexes); err != nil {
+			if typed.Name == request.GroupFieldName {
+				if err := c.compileGroupProjection(roleID, ordinal, typed, indexes); err != nil {
+					return err
+				}
+			} else if err := c.compileSelectedRelation(roleID, ordinal, typed, indexes); err != nil {
 				return err
 			}
 		case request.Select:
 			child := typed
-			if err := c.compileSelectedRelation(roleID, ordinal, &child, indexes); err != nil {
+			if child.Name == request.GroupFieldName {
+				if err := c.compileGroupProjection(roleID, ordinal, &child, indexes); err != nil {
+					return err
+				}
+			} else if err := c.compileSelectedRelation(roleID, ordinal, &child, indexes); err != nil {
 				return err
 			}
-		case *request.Aggregate, request.Aggregate:
-			return fmt.Errorf("role %q: aggregates remain unsupported", roleID)
+		case *request.Aggregate:
+			if typed == nil {
+				return fmt.Errorf("role %q: nil aggregate selection", roleID)
+			}
+			if err := c.compileAggregate(roleID, ordinal, typed, indexes); err != nil {
+				return err
+			}
+		case request.Aggregate:
+			aggregate := typed
+			if err := c.compileAggregate(roleID, ordinal, &aggregate, indexes); err != nil {
+				return err
+			}
 		default:
 			return fmt.Errorf("role %q: unsupported selection %T", roleID, item)
 		}
 	}
 	role = c.roles[roleID]
-	role.filter = selection.Filter
+	remainingFilter, aggregateFilters := splitAggregateFilters(selection.Filter, role.aggregates)
+	role.filter = remainingFilter
+	for index, filter := range aggregateFilters {
+		if filter.HasValue() {
+			role.aggregates[index].matcher = compileScopedRequestFilter(filter.Value(), role.filterScope)
+		}
+	}
+	c.roles[roleID] = role
+	if remainingFilter.HasValue() {
+		if err := c.collectRelationFilter(roleID, remainingFilter.Value().Conditions, indexes); err != nil {
+			return err
+		}
+		role = c.roles[roleID]
+		role.matcher = compileScopedRequestFilter(remainingFilter.Value(), role.filterScope)
+		c.roles[roleID] = role
+	}
+	return nil
+}
+
+func (c *relationCompiler) compileGroupBy(selection *request.Select, indexes map[string]int) error {
+	c.grouped = true
+	groupBy := selection.GroupBy.Value()
+	fields := make([]groupField, 0, len(groupBy.Fields))
+	for _, name := range groupBy.Fields {
+		sourceIndex, ok := indexes[name]
+		if !ok {
+			return fmt.Errorf("source %q has no group field %q", c.roles[rootSourceID].source.Name, name)
+		}
+		kind := c.roles[rootSourceID].source.Fields[sourceIndex].Kind
+		if kind == nil || kind.IsObject() || kind.IsArray() {
+			return fmt.Errorf("group field %q on source %q is not scalar", name, c.roles[rootSourceID].source.Name)
+		}
+		destinationIndexes := make([]int, 0, 1)
+		for index, destination := range c.view.Fields {
+			if destination.Name == name {
+				destinationIndexes = append(destinationIndexes, index)
+			}
+		}
+		fields = append(fields, groupField{
+			Name:               name,
+			Kind:               kind,
+			sourceIndex:        sourceIndex,
+			destinationIndexes: destinationIndexes,
+		})
+		c.selected[rootSourceID][sourceIndex] = struct{}{}
+	}
+	c.groupFields = fields
+	return nil
+}
+
+func (c *relationCompiler) compileGroupProjection(
+	roleID dataflow.SourceID,
+	_ int,
+	selection *request.Select,
+	indexes map[string]int,
+) error {
+	if roleID != rootSourceID || !c.grouped {
+		return fmt.Errorf("role %q: GROUP requires root groupBy", roleID)
+	}
+	role := c.roles[roleID]
+	responseName := request.GroupFieldName
+	if selection.Alias.HasValue() {
+		responseName = selection.Alias.Value()
+	}
+	destinationIndexes := make([]int, 0, 1)
+	outputSchema := client.CollectionVersion{}
+	for index, destination := range role.outputSchema.Fields {
+		if destination.Name != responseName {
+			continue
+		}
+		destinationIndexes = append(destinationIndexes, index)
+		if outputSchema.CollectionID == "" && destination.Kind != nil && destination.Kind.IsObject() {
+			if resolved, ok := c.resolveTarget(role.outputSchema, destination.Kind); ok {
+				outputSchema = resolved
+			}
+		}
+	}
+	output := make([]fieldAssignment, 0, len(selection.Fields))
+	aliases := make(map[string]filterBinding)
+	for _, item := range selection.Fields {
+		var field request.Field
+		switch typed := item.(type) {
+		case *request.Field:
+			if typed == nil {
+				return fmt.Errorf("group %q: nil field selection", responseName)
+			}
+			field = *typed
+		case request.Field:
+			field = typed
+		default:
+			return fmt.Errorf("group %q: relation selection %T remains unsupported", responseName, item)
+		}
+		sourceIndex, ok := indexes[field.Name]
+		if !ok {
+			return fmt.Errorf("source %q has no GROUP field %q", role.source.Name, field.Name)
+		}
+		kind := role.source.Fields[sourceIndex].Kind
+		if kind == nil || kind.IsObject() {
+			return fmt.Errorf("group field %q on source %q is not scalar", field.Name, role.source.Name)
+		}
+		c.selected[roleID][sourceIndex] = struct{}{}
+		outputName := field.Name
+		if field.Alias.HasValue() {
+			outputName = field.Alias.Value()
+			if _, exists := aliases[outputName]; !exists {
+				aliases[outputName] = filterBinding{index: sourceIndex}
+			}
+		}
+		for destinationIndex, destination := range outputSchema.Fields {
+			if destination.Name == outputName {
+				output = append(output, fieldAssignment{sourceIndex: sourceIndex, destinationIndex: destinationIndex})
+			}
+		}
+	}
 	if selection.Filter.HasValue() {
 		if err := c.collectRelationFilter(roleID, selection.Filter.Value().Conditions, indexes); err != nil {
 			return err
 		}
+	}
+	role = c.roles[roleID]
+	scope := &filterScope{
+		fields:  make(map[string]filterBinding, len(role.filterScope.fields)),
+		aliases: make(map[string]filterBinding, len(role.filterScope.aliases)+len(aliases)),
+	}
+	for name, binding := range role.filterScope.fields {
+		scope.fields[name] = binding
+	}
+	for name, binding := range role.filterScope.aliases {
+		scope.aliases[name] = binding
+	}
+	for name, binding := range aliases {
+		if _, exists := scope.aliases[name]; !exists {
+			scope.aliases[name] = binding
+		}
+	}
+	projection := groupProjection{
+		responseName:       responseName,
+		destinationIndexes: destinationIndexes,
+		outputSchema:       outputSchema,
+		output:             output,
+	}
+	if selection.Filter.HasValue() {
+		projection.matcher = compileScopedRequestFilter(selection.Filter.Value(), scope)
+	}
+	role.groups = append(role.groups, projection)
+	c.roles[roleID] = role
+	return nil
+}
+
+func aggregateRoleID(
+	parent dataflow.SourceID,
+	aggregateOrdinal int,
+	targetOrdinal int,
+	host string,
+) dataflow.SourceID {
+	return dataflow.SourceID(fmt.Sprintf("%s/a%d:t%d:%d:%s", parent, aggregateOrdinal, targetOrdinal, len(host), host))
+}
+
+func (c *relationCompiler) compileAggregate(
+	roleID dataflow.SourceID,
+	aggregateOrdinal int,
+	aggregate *request.Aggregate,
+	indexes map[string]int,
+) error {
+	kind, ok := aggregateKindByName(aggregate.Name)
+	if !ok {
+		return fmt.Errorf("role %q: unsupported aggregate %q", roleID, aggregate.Name)
+	}
+	role := c.roles[roleID]
+	responseName := aggregate.Name
+	if aggregate.Alias.HasValue() {
+		responseName = aggregate.Alias.Value()
+	}
+	projection := aggregateProjection{
+		kind:         kind,
+		name:         aggregate.Name,
+		responseName: responseName,
+		evalIndex:    role.evalWidth,
+		targets:      make([]aggregateTarget, 0, len(aggregate.Targets)),
+	}
+	role.evalWidth++
+	if _, exists := role.filterScope.fields[aggregate.Name]; !exists {
+		role.filterScope.fields[aggregate.Name] = filterBinding{index: projection.evalIndex}
+	}
+	if _, exists := role.filterScope.aliases[responseName]; !exists {
+		role.filterScope.aliases[responseName] = filterBinding{index: projection.evalIndex}
+	}
+	for index, destination := range role.outputSchema.Fields {
+		if destination.Name == responseName {
+			projection.destinationIndexes = append(projection.destinationIndexes, index)
+		}
+	}
+	c.roles[roleID] = role
+	for targetOrdinal, target := range aggregate.Targets {
+		if target == nil {
+			return fmt.Errorf("aggregate %q target %d is nil", responseName, targetOrdinal)
+		}
+		descriptor, err := c.compileAggregateTarget(
+			roleID,
+			aggregateOrdinal,
+			targetOrdinal,
+			kind,
+			target,
+			indexes,
+		)
+		if err != nil {
+			return fmt.Errorf("aggregate %q target %d: %w", responseName, targetOrdinal, err)
+		}
+		projection.targets = append(projection.targets, descriptor)
+	}
+	role = c.roles[roleID]
+	role.aggregates = append(role.aggregates, projection)
+	c.roles[roleID] = role
+	return nil
+}
+
+func (c *relationCompiler) compileAggregateTarget(
+	roleID dataflow.SourceID,
+	aggregateOrdinal int,
+	targetOrdinal int,
+	kind aggregateKind,
+	target *request.AggregateTarget,
+	indexes map[string]int,
+) (aggregateTarget, error) {
+	descriptor := aggregateTarget{hostIndex: -1, valueIndex: -1}
+	role := c.roles[roleID]
+	if target.HostName == request.GroupFieldName {
+		if roleID != rootSourceID || !c.grouped {
+			return descriptor, fmt.Errorf("group target requires root groupBy")
+		}
+		descriptor.mode = aggregateTargetGroup
+		valueKind, err := c.compileDocumentAggregateTarget(roleID, target, indexes, &descriptor)
+		if err != nil {
+			return descriptor, err
+		}
+		if err := setAggregateNumericMetadata(&descriptor, kind, valueKind, false); err != nil {
+			return descriptor, err
+		}
+		return descriptor, nil
+	}
+
+	hostIndex, ok := indexes[target.HostName]
+	if !ok {
+		return descriptor, fmt.Errorf("source %q has no field %q", role.source.Name, target.HostName)
+	}
+	hostField := role.source.Fields[hostIndex]
+	if hostField.Kind == nil {
+		return descriptor, fmt.Errorf("field %q on source %q has no kind", target.HostName, role.source.Name)
+	}
+	if !hostField.Kind.IsObject() {
+		descriptor.mode = aggregateTargetField
+		descriptor.hostIndex = hostIndex
+		c.selected[roleID][hostIndex] = struct{}{}
+		if target.ChildName.HasValue() && target.ChildName.Value() != "" {
+			return descriptor, fmt.Errorf(
+				"inline field target %q cannot have child %q",
+				target.HostName,
+				target.ChildName.Value(),
+			)
+		}
+		if target.Filter.HasValue() {
+			descriptor.matcher = compileScopedRequestFilter(target.Filter.Value(), nil)
+		}
+		if err := setAggregateNumericMetadata(&descriptor, kind, hostField.Kind, hostField.Kind.IsArray()); err != nil {
+			return descriptor, err
+		}
+		descriptor.integerViaFloat64 = kind != aggregateCount && !hostField.Kind.IsArray() && isIntegerKind(hostField.Kind)
+		return descriptor, nil
+	}
+
+	childID := aggregateRoleID(roleID, aggregateOrdinal, targetOrdinal, target.HostName)
+	if err := c.addRelation(roleID, childID, hostField, nil, true, target.HostName); err != nil {
+		return descriptor, err
+	}
+	edgeID := relationEdgeID("e:" + string(childID))
+	edge := c.edges[edgeID]
+	descriptor.mode = aggregateTargetRelation
+	descriptor.edge = edgeID
+	descriptor.hostIndex = edge.evalIndex
+	child := c.roles[childID]
+	childIndexes, err := sourceFieldIndexes(child.source)
+	if err != nil {
+		return descriptor, err
+	}
+	valueKind, err := c.compileDocumentAggregateTarget(childID, target, childIndexes, &descriptor)
+	if err != nil {
+		return descriptor, err
+	}
+	if err := setAggregateNumericMetadata(&descriptor, kind, valueKind, false); err != nil {
+		return descriptor, err
+	}
+	return descriptor, nil
+}
+
+func (c *relationCompiler) compileDocumentAggregateTarget(
+	roleID dataflow.SourceID,
+	target *request.AggregateTarget,
+	indexes map[string]int,
+	descriptor *aggregateTarget,
+) (client.FieldKind, error) {
+	role := c.roles[roleID]
+	var valueKind client.FieldKind
+	if target.ChildName.HasValue() && target.ChildName.Value() != "" {
+		childName := target.ChildName.Value()
+		valueIndex, ok := indexes[childName]
+		if !ok {
+			return nil, fmt.Errorf("source %q has no aggregate child field %q", role.source.Name, childName)
+		}
+		valueKind = role.source.Fields[valueIndex].Kind
+		if valueKind == nil || valueKind.IsObject() {
+			return nil, fmt.Errorf("aggregate child field %q on source %q is not scalar", childName, role.source.Name)
+		}
+		descriptor.valueIndex = valueIndex
+		c.selected[roleID][valueIndex] = struct{}{}
+	}
+	if target.Filter.HasValue() {
+		if err := c.collectOwnFilterFields(roleID, target.Filter.Value().Conditions, indexes); err != nil {
+			return nil, err
+		}
 		role = c.roles[roleID]
-		role.matcher = compileScopedRequestFilter(selection.Filter.Value(), role.filterScope)
-		c.roles[roleID] = role
+		descriptor.matcher = compileScopedRequestFilter(target.Filter.Value(), role.filterScope)
+	}
+	return valueKind, nil
+}
+
+func (c *relationCompiler) collectOwnFilterFields(
+	roleID dataflow.SourceID,
+	value any,
+	indexes map[string]int,
+) error {
+	switch typed := value.(type) {
+	case map[string]any:
+		for key, clause := range typed {
+			if index, ok := indexes[key]; ok {
+				kind := c.roles[roleID].source.Fields[index].Kind
+				if kind == nil || kind.IsObject() {
+					return fmt.Errorf("aggregate filter field %q must be contributor-local scalar", key)
+				}
+				c.selected[roleID][index] = struct{}{}
+				continue
+			}
+			if key == request.FilterOpAnd || key == request.FilterOpOr || key == request.FilterOpNot ||
+				key == request.AliasFieldName || !strings.HasPrefix(key, "_") {
+				if err := c.collectOwnFilterFields(roleID, clause, indexes); err != nil {
+					return err
+				}
+			}
+		}
+	case []any:
+		for _, clause := range typed {
+			if err := c.collectOwnFilterFields(roleID, clause, indexes); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
+}
+
+func aggregateKindByName(name string) (aggregateKind, bool) {
+	switch name {
+	case request.CountFieldName:
+		return aggregateCount, true
+	case request.SumFieldName:
+		return aggregateSum, true
+	case request.AverageFieldName:
+		return aggregateAverage, true
+	case request.MinFieldName:
+		return aggregateMin, true
+	case request.MaxFieldName:
+		return aggregateMax, true
+	default:
+		return 0, false
+	}
+}
+
+func setAggregateNumericMetadata(
+	target *aggregateTarget,
+	kind aggregateKind,
+	fieldKind client.FieldKind,
+	inlineArray bool,
+) error {
+	if kind == aggregateCount {
+		target.result = semantics.ResultInt64
+		return nil
+	}
+	if fieldKind == nil {
+		return fmt.Errorf("aggregate requires a numeric child field")
+	}
+	scalar := fieldKind
+	if array, ok := fieldKind.(client.ScalarArrayKind); ok {
+		scalar = array.SubKind()
+	}
+	switch scalar {
+	case client.FieldKind_NILLABLE_INT, client.FieldKind_INT:
+		target.result = semantics.ResultInt64
+	case client.FieldKind_NILLABLE_FLOAT32, client.FieldKind_FLOAT32:
+		target.result = semantics.ResultFloat64
+		if inlineArray {
+			target.accumulator = semantics.AccumulatorFloat32
+		}
+	case client.FieldKind_NILLABLE_FLOAT64, client.FieldKind_FLOAT64:
+		target.result = semantics.ResultFloat64
+	default:
+		return fmt.Errorf("aggregate target kind %q is not numeric", fieldKind.String())
+	}
+	return nil
+}
+
+func isIntegerKind(kind client.FieldKind) bool {
+	return kind == client.FieldKind_NILLABLE_INT || kind == client.FieldKind_INT
+}
+
+func splitAggregateFilters(
+	filter immutable.Option[request.Filter],
+	projections []aggregateProjection,
+) (immutable.Option[request.Filter], []immutable.Option[request.Filter]) {
+	result := make([]immutable.Option[request.Filter], len(projections))
+	if !filter.HasValue() || len(projections) == 0 {
+		return filter, result
+	}
+	remaining, extracted := splitAggregateConditions(filter.Value().Conditions, projections)
+	remainingFilter := immutable.None[request.Filter]()
+	if len(remaining) > 0 {
+		remainingFilter = immutable.Some(request.Filter{Conditions: remaining})
+	}
+	for index, conditions := range extracted {
+		if len(conditions) > 0 {
+			result[index] = immutable.Some(request.Filter{Conditions: conditions})
+		}
+	}
+	return remainingFilter, result
+}
+
+func splitAggregateConditions(
+	conditions map[string]any,
+	projections []aggregateProjection,
+) (map[string]any, []map[string]any) {
+	remaining := make(map[string]any)
+	extracted := make([]map[string]any, len(projections))
+	for index := range extracted {
+		extracted[index] = make(map[string]any)
+	}
+	for name, clause := range conditions {
+		if name == request.AliasFieldName {
+			aliasConditions, ok := clause.(map[string]any)
+			if !ok {
+				remaining[name] = clause
+				continue
+			}
+			remainingAliases := make(map[string]any)
+			extractedAliases := make([]map[string]any, len(projections))
+			for index := range extractedAliases {
+				extractedAliases[index] = make(map[string]any)
+			}
+			for alias, aliasClause := range aliasConditions {
+				if index := aggregateFilterProjection(projections, alias, true); index >= 0 {
+					extractedAliases[index][alias] = aliasClause
+				} else {
+					remainingAliases[alias] = aliasClause
+				}
+			}
+			if len(remainingAliases) > 0 {
+				remaining[name] = remainingAliases
+			}
+			for index, aliases := range extractedAliases {
+				if len(aliases) > 0 {
+					extracted[index][name] = aliases
+				}
+			}
+			continue
+		}
+		if index := aggregateFilterProjection(projections, name, false); index >= 0 {
+			extracted[index][name] = clause
+			continue
+		}
+		if name == request.FilterOpAnd || name == request.FilterOpOr || name == request.FilterOpNot {
+			splitAggregateLogicalClause(name, clause, projections, remaining, extracted)
+			continue
+		}
+		remaining[name] = clause
+	}
+	return remaining, extracted
+}
+
+func splitAggregateLogicalClause(
+	operation string,
+	clause any,
+	projections []aggregateProjection,
+	remaining map[string]any,
+	extracted []map[string]any,
+) {
+	switch typed := clause.(type) {
+	case map[string]any:
+		remainingChild, extractedChildren := splitAggregateConditions(typed, projections)
+		if len(remainingChild) > 0 {
+			remaining[operation] = remainingChild
+		}
+		for index, child := range extractedChildren {
+			if len(child) > 0 {
+				extracted[index][operation] = child
+			}
+		}
+	case []any:
+		remainingItems := make([]any, 0, len(typed))
+		extractedItems := make([][]any, len(projections))
+		for _, item := range typed {
+			conditions, ok := item.(map[string]any)
+			if !ok {
+				remainingItems = append(remainingItems, item)
+				continue
+			}
+			remainingChild, extractedChildren := splitAggregateConditions(conditions, projections)
+			if len(remainingChild) > 0 {
+				remainingItems = append(remainingItems, remainingChild)
+			}
+			for index, child := range extractedChildren {
+				if len(child) > 0 {
+					extractedItems[index] = append(extractedItems[index], child)
+				}
+			}
+		}
+		if len(remainingItems) > 0 {
+			remaining[operation] = remainingItems
+		}
+		for index, items := range extractedItems {
+			if len(items) > 0 {
+				extracted[index][operation] = items
+			}
+		}
+	default:
+		remaining[operation] = clause
+	}
+}
+
+func aggregateFilterProjection(projections []aggregateProjection, name string, alias bool) int {
+	for index, projection := range projections {
+		if alias && projection.responseName == name || !alias && projection.name == name {
+			return index
+		}
+	}
+	return -1
+}
+
+func (p *Plan) encodeGroupKey(row core.Doc) ([]byte, error) {
+	return encodeGroupKey(p.GroupFields, row)
+}
+
+func encodeGroupKey(fields []groupField, row core.Doc) ([]byte, error) {
+	values := make([]client.NormalValue, len(fields))
+	for index, field := range fields {
+		if field.sourceIndex < 0 || field.sourceIndex >= len(row.Fields) {
+			return nil, fmt.Errorf("group field %q index %d is unavailable", field.Name, field.sourceIndex)
+		}
+		value, err := normalizeGroupValue(row.Fields[field.sourceIndex], field.Kind)
+		if err != nil {
+			return nil, fmt.Errorf("normalize group field %q: %w", field.Name, err)
+		}
+		values[index] = value
+	}
+	encoded := keys.EncodeViewGroupKey(values)
+	if encoded == nil {
+		return []byte{}, nil
+	}
+	return encoded, nil
+}
+
+func (p *Plan) decodeGroupKey(rowKey []byte) ([]any, error) {
+	kinds := make([]client.FieldKind, len(p.GroupFields))
+	for index, field := range p.GroupFields {
+		kinds[index] = field.Kind
+	}
+	values, err := keys.DecodeViewGroupKey(rowKey, kinds)
+	if err != nil {
+		return nil, fmt.Errorf("decode group key: %w", err)
+	}
+	result := make([]any, len(values))
+	for index, value := range values {
+		result[index] = unwrapGroupValue(value, p.GroupFields[index].Kind)
+	}
+	return result, nil
+}
+
+func unwrapGroupValue(value client.NormalValue, kind client.FieldKind) any {
+	unwrapped := value.Unwrap()
+	if unwrapped == nil || kind != client.FieldKind_NILLABLE_BLOB && kind != client.FieldKind_BLOB {
+		return unwrapped
+	}
+	if text, ok := unwrapped.(string); ok {
+		return []byte(text)
+	}
+	return unwrapped
+}
+
+func normalizeGroupValue(value any, kind client.FieldKind) (client.NormalValue, error) {
+	if kind == nil {
+		return nil, fmt.Errorf("group field has no kind")
+	}
+	var normalized client.NormalValue
+	var err error
+	if value == nil {
+		normalized, err = client.NewNormalNil(kind)
+	} else {
+		normalized, err = client.NewNormalValue(value)
+	}
+	if err == nil && (kind == client.FieldKind_NILLABLE_BLOB || kind == client.FieldKind_BLOB) {
+		if bytesValue, ok := normalized.Bytes(); ok {
+			normalized = client.NewNormalString(string(bytesValue))
+		} else if optional, ok := normalized.NillableBytes(); ok {
+			if optional.HasValue() {
+				normalized = client.NewNormalString(string(optional.Value()))
+			} else {
+				normalized, err = client.NewNormalNil(kind)
+			}
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !normalGroupKindCompatible(normalized, kind) {
+		return nil, fmt.Errorf("value %T is incompatible with %q", value, kind.String())
+	}
+	return normalized, nil
+}
+
+func normalGroupKindCompatible(value client.NormalValue, kind client.FieldKind) bool {
+	if value.IsNil() {
+		return kind.IsNillable()
+	}
+	switch kind {
+	case client.FieldKind_NILLABLE_BOOL, client.FieldKind_BOOL:
+		_, direct := value.Bool()
+		_, optional := value.NillableBool()
+		return direct || optional
+	case client.FieldKind_NILLABLE_INT, client.FieldKind_INT:
+		_, direct := value.Int()
+		_, optional := value.NillableInt()
+		return direct || optional
+	case client.FieldKind_NILLABLE_FLOAT32, client.FieldKind_FLOAT32:
+		_, direct := value.Float32()
+		_, optional := value.NillableFloat32()
+		return direct || optional
+	case client.FieldKind_NILLABLE_FLOAT64, client.FieldKind_FLOAT64:
+		_, direct := value.Float64()
+		_, optional := value.NillableFloat64()
+		return direct || optional
+	case client.FieldKind_DocID, client.FieldKind_NILLABLE_STRING, client.FieldKind_STRING:
+		_, direct := value.String()
+		_, optional := value.NillableString()
+		return direct || optional
+	case client.FieldKind_NILLABLE_BLOB, client.FieldKind_BLOB:
+		_, direct := value.String()
+		_, optional := value.NillableString()
+		return direct || optional
+	case client.FieldKind_NILLABLE_DATETIME, client.FieldKind_DATETIME:
+		_, direct := value.Time()
+		_, optional := value.NillableTime()
+		return direct || optional
+	case client.FieldKind_NILLABLE_JSON, client.FieldKind_JSON:
+		_, ok := value.JSON()
+		return ok
+	default:
+		return false
+	}
+}
+
+type groupKeyNode struct {
+	fields []groupField
+}
+
+func (n groupKeyNode) Step(ctx context.Context, input dataflow.Delta, _ dataflow.StateStore) (dataflow.Delta, error) {
+	output := make([]dataflow.Entry, 0, len(input.Entries))
+	for _, entry := range input.Entries {
+		if err := ctx.Err(); err != nil {
+			return dataflow.Delta{}, err
+		}
+		key, err := encodeGroupKey(n.fields, entry.Row)
+		if err != nil {
+			return dataflow.Delta{}, err
+		}
+		entry.Key = key
+		output = append(output, entry)
+	}
+	return dataflow.Delta{Entries: output}.Consolidate(), nil
 }
 
 func sourceFieldIndexes(source client.CollectionVersion) (map[string]int, error) {
@@ -730,6 +1493,13 @@ func (c *relationCompiler) compileCircuit() *dataflow.Circuit {
 		circuit.Inputs[roleID] = []dataflow.NodeID{projectID}
 		circuit.Edges[projectID] = []dataflow.NodeID{baseID}
 		circuit.Order = append(circuit.Order, projectID, baseID)
+		if roleID == rootSourceID && c.grouped {
+			circuit.Nodes[rootGroupKeyNodeID] = groupKeyNode{fields: c.groupFields}
+			circuit.Nodes[rootGroupArrangeNodeID] = dataflow.Arrange{Trace: rootGroupTraceID}
+			circuit.Edges[projectID] = append(circuit.Edges[projectID], rootGroupKeyNodeID)
+			circuit.Edges[rootGroupKeyNodeID] = []dataflow.NodeID{rootGroupArrangeNodeID}
+			circuit.Order = append(circuit.Order, rootGroupKeyNodeID, rootGroupArrangeNodeID)
+		}
 		for _, edge := range carrierEdges[roleID] {
 			keyID := dataflow.NodeID(string(edge.id) + ".key")
 			arrangeID := dataflow.NodeID(string(edge.id) + ".arrange")

@@ -20,6 +20,7 @@ import (
 	"github.com/sourcenetwork/defradb/client/request"
 	"github.com/sourcenetwork/defradb/internal/core"
 	"github.com/sourcenetwork/defradb/internal/dataflow"
+	"github.com/sourcenetwork/defradb/internal/query/semantics"
 	"github.com/sourcenetwork/immutable"
 )
 
@@ -629,6 +630,370 @@ func TestCompileRepeatedSelfRolesAndDeterminism(t *testing.T) {
 	}, nil)
 	require.NoError(t, err)
 	require.Equal(t, first.Fingerprint, withUnrelated.Fingerprint)
+}
+
+func TestCompileGroupedMetadataAndKeyRoundTrip(t *testing.T) {
+	source := compilerSource()
+	source.Fields = append(source.Fields,
+		client.CollectionFieldDescription{Name: "region", Kind: client.FieldKind_NILLABLE_STRING},
+		client.CollectionFieldDescription{Name: "token", Kind: client.FieldKind_NILLABLE_BLOB},
+	)
+	query := request.Select{
+		Field: request.Field{Name: source.Name},
+		ChildSelect: request.ChildSelect{Fields: []request.Selection{
+			&request.Field{Name: "token"},
+			&request.Field{Name: "region"},
+		}},
+		Groupable: request.Groupable{GroupBy: immutable.Some(request.GroupBy{Fields: []string{"region", "token"}})},
+	}
+	view := compilerView(query)
+	view.Fields = []client.CollectionFieldDescription{
+		{Name: request.DocIDFieldName, Kind: client.FieldKind_DocID},
+		{Name: "token", Kind: client.FieldKind_NILLABLE_BLOB},
+		{Name: "region", Kind: client.FieldKind_NILLABLE_STRING},
+	}
+
+	plan, err := Compile(view, map[string]client.CollectionVersion{source.Name: source}, nil)
+	require.NoError(t, err)
+	require.True(t, plan.Grouped)
+	require.Equal(t, rootGroupTraceID, plan.groupTraceID)
+	require.Equal(t, []groupField{
+		{Name: "region", Kind: client.FieldKind_NILLABLE_STRING, sourceIndex: 6, destinationIndexes: []int{2}},
+		{Name: "token", Kind: client.FieldKind_NILLABLE_BLOB, sourceIndex: 7, destinationIndexes: []int{1}},
+	}, plan.GroupFields)
+	require.Equal(t, []int{6, 7}, plan.Roles[rootSourceID].projection)
+
+	row := core.Doc{Fields: make(core.DocFields, len(source.Fields))}
+	row.Fields[6] = nil
+	row.Fields[7] = []byte{}
+	key, err := plan.encodeGroupKey(row)
+	require.NoError(t, err)
+	decoded, err := plan.decodeGroupKey(key)
+	require.NoError(t, err)
+	require.Equal(t, []any{nil, []byte{}}, decoded)
+	row.Fields[7] = nil
+	nilBytesKey, err := plan.encodeGroupKey(row)
+	require.NoError(t, err)
+	require.NotEqual(t, key, nilBytesKey, "nil and empty bytes must be distinct group keys")
+	row.Fields[7] = []byte{}
+
+	row.Fields[6] = ""
+	emptyStringKey, err := plan.encodeGroupKey(row)
+	require.NoError(t, err)
+	require.NotEqual(t, key, emptyStringKey, "nil and an empty scalar value must be distinct group keys")
+
+	_, err = plan.decodeGroupKey(append(append([]byte{}, emptyStringKey...), 0))
+	require.Error(t, err, "trailing group-key bytes must be rejected")
+	row.Fields[6] = int64(1)
+	_, err = plan.encodeGroupKey(row)
+	require.Error(t, err, "projected values incompatible with group metadata must fail")
+
+	require.IsType(t, dataflow.Transform{}, plan.Circuit.Nodes[rootProjectNodeID])
+	require.IsType(t, dataflow.Arrange{}, plan.Circuit.Nodes[rootBaseNodeID])
+	require.IsType(t, groupKeyNode{}, plan.Circuit.Nodes[rootGroupKeyNodeID])
+	groupArrange, ok := plan.Circuit.Nodes[rootGroupArrangeNodeID].(dataflow.Arrange)
+	require.True(t, ok)
+	require.Equal(t, rootGroupTraceID, groupArrange.Trace)
+	require.Equal(t, []dataflow.NodeID{rootBaseNodeID, rootGroupKeyNodeID}, plan.Circuit.Edges[rootProjectNodeID])
+	require.Equal(t, []dataflow.NodeID{rootGroupArrangeNodeID}, plan.Circuit.Edges[rootGroupKeyNodeID])
+	require.Equal(t, []dataflow.NodeID{
+		rootProjectNodeID,
+		rootBaseNodeID,
+		rootGroupKeyNodeID,
+		rootGroupArrangeNodeID,
+	}, plan.Circuit.Order)
+}
+
+func TestCompileGroupedEmptyFieldList(t *testing.T) {
+	source := compilerSource()
+	query := compilerQuery()
+	query.GroupBy = immutable.Some(request.GroupBy{Fields: []string{}})
+	plan, err := Compile(compilerView(query), map[string]client.CollectionVersion{source.Name: source}, nil)
+	require.NoError(t, err)
+	require.True(t, plan.Grouped)
+	require.Empty(t, plan.GroupFields)
+
+	key, err := plan.encodeGroupKey(core.Doc{Fields: core.DocFields{"ignored"}})
+	require.NoError(t, err)
+	require.Empty(t, key)
+	decoded, err := plan.decodeGroupKey(key)
+	require.NoError(t, err)
+	require.Empty(t, decoded)
+	require.Contains(t, plan.Circuit.Nodes, rootGroupArrangeNodeID)
+	require.Len(t, plan.Circuit.Nodes, 4, "grouping adds exactly one arrangement beside the root base")
+}
+
+func TestCompileAggregateKindsTargetsHavingAndProjectionClosure(t *testing.T) {
+	view, sources, parent, child, relationName := relationCompilerFixture(true)
+	parent.Fields = append(parent.Fields,
+		client.CollectionFieldDescription{Name: "amount", Kind: client.FieldKind_INT},
+		client.CollectionFieldDescription{Name: "scores", Kind: client.FieldKind_FLOAT32_ARRAY},
+		client.CollectionFieldDescription{Name: "category", Kind: client.FieldKind_NILLABLE_STRING},
+	)
+	child.Fields = append(child.Fields,
+		client.CollectionFieldDescription{Name: "score", Kind: client.FieldKind_INT},
+	)
+	sources[parent.Name] = parent
+	sources[child.VersionID] = child
+	query := request.Select{
+		Field: request.Field{Name: parent.Name},
+		ChildSelect: request.ChildSelect{Fields: []request.Selection{
+			&request.Aggregate{
+				Field:   request.Field{Name: request.CountFieldName, Alias: immutable.Some("itemCount")},
+				Targets: []*request.AggregateTarget{{HostName: "scores"}},
+			},
+			&request.Aggregate{
+				Field:   request.Field{Name: request.SumFieldName, Alias: immutable.Some("total")},
+				Targets: []*request.AggregateTarget{{HostName: "amount"}},
+			},
+			&request.Aggregate{
+				Field:   request.Field{Name: request.AverageFieldName, Alias: immutable.Some("mean")},
+				Targets: []*request.AggregateTarget{{HostName: "scores"}},
+			},
+			&request.Aggregate{
+				Field: request.Field{Name: request.MinFieldName, Alias: immutable.Some("least")},
+				Targets: []*request.AggregateTarget{{
+					HostName:  relationName,
+					ChildName: immutable.Some("score"),
+					Filterable: request.Filterable{Filter: immutable.Some(request.Filter{Conditions: map[string]any{
+						"title": map[string]any{"_eq": "kept"},
+					}})},
+				}},
+			},
+			&request.Aggregate{
+				Field: request.Field{Name: request.MaxFieldName, Alias: immutable.Some("greatest")},
+				Targets: []*request.AggregateTarget{{
+					HostName:  request.GroupFieldName,
+					ChildName: immutable.Some("amount"),
+				}},
+			},
+		}},
+		Filterable: request.Filterable{Filter: immutable.Some(request.Filter{Conditions: map[string]any{
+			request.FilterOpAnd: []any{
+				map[string]any{"name": map[string]any{"_eq": "Ada"}},
+				map[string]any{request.AliasFieldName: map[string]any{"total": map[string]any{"_gt": int64(5)}}},
+			},
+		}})},
+		Groupable: request.Groupable{GroupBy: immutable.Some(request.GroupBy{Fields: []string{"category"}})},
+	}
+	view.Query = immutable.Some(client.QuerySource{Query: query})
+	view.Fields = []client.CollectionFieldDescription{
+		{Name: request.DocIDFieldName, Kind: client.FieldKind_DocID},
+		{Name: "category", Kind: client.FieldKind_NILLABLE_STRING},
+		{Name: "itemCount", Kind: client.FieldKind_INT},
+		{Name: "total", Kind: client.FieldKind_INT},
+		{Name: "mean", Kind: client.FieldKind_FLOAT64},
+		{Name: "least", Kind: client.FieldKind_INT},
+		{Name: "greatest", Kind: client.FieldKind_INT},
+	}
+
+	plan, err := Compile(view, sources, nil)
+	require.NoError(t, err)
+	root := plan.Roles[rootSourceID]
+	require.Equal(t, []int{1, 3, 4, 5}, root.projection,
+		"root filter, aggregate targets, and group key must form one projection closure")
+	require.Len(t, root.aggregates, 5)
+	require.Equal(t, []aggregateKind{
+		aggregateCount,
+		aggregateSum,
+		aggregateAverage,
+		aggregateMin,
+		aggregateMax,
+	}, []aggregateKind{
+		root.aggregates[0].kind,
+		root.aggregates[1].kind,
+		root.aggregates[2].kind,
+		root.aggregates[3].kind,
+		root.aggregates[4].kind,
+	})
+	require.Equal(t, []int{6, 7, 8, 9, 11}, []int{
+		root.aggregates[0].evalIndex,
+		root.aggregates[1].evalIndex,
+		root.aggregates[2].evalIndex,
+		root.aggregates[3].evalIndex,
+		root.aggregates[4].evalIndex,
+	})
+	require.Equal(t, aggregateTargetField, root.aggregates[0].targets[0].mode)
+	require.Equal(t, aggregateTargetField, root.aggregates[1].targets[0].mode)
+	require.Equal(t, aggregateTargetField, root.aggregates[2].targets[0].mode)
+	require.Equal(t, aggregateTargetRelation, root.aggregates[3].targets[0].mode)
+	require.Equal(t, aggregateTargetGroup, root.aggregates[4].targets[0].mode)
+	require.Equal(t, semantics.AccumulatorFloat32, root.aggregates[2].targets[0].accumulator)
+	require.Equal(t, semantics.ResultInt64, root.aggregates[1].targets[0].result)
+	require.True(t, root.aggregates[1].targets[0].integerViaFloat64)
+	require.False(t, root.aggregates[4].targets[0].integerViaFloat64)
+	require.Equal(t, []string{"itemCount", "total", "mean", "least", "greatest"}, []string{
+		root.aggregates[0].responseName,
+		root.aggregates[1].responseName,
+		root.aggregates[2].responseName,
+		root.aggregates[3].responseName,
+		root.aggregates[4].responseName,
+	})
+
+	hiddenID := aggregateRoleID(rootSourceID, 3, 0, relationName)
+	hidden := plan.Roles[hiddenID]
+	require.Equal(t, []int{2, 3, 4}, hidden.projection,
+		"related value, contribution filter, and FK must all survive projection")
+	require.Equal(t, relationEdgeID("e:"+string(hiddenID)), root.aggregates[3].targets[0].edge)
+	require.Equal(t, 10, root.aggregates[3].targets[0].hostIndex)
+	require.Equal(t, 4, root.aggregates[3].targets[0].valueIndex)
+
+	evaluation := core.Doc{Fields: make(core.DocFields, root.evalWidth)}
+	evaluation.Fields[1] = "Ada"
+	evaluation.Fields[root.aggregates[1].evalIndex] = int64(6)
+	matched, err := root.matcher.Match(evaluation)
+	require.NoError(t, err)
+	require.True(t, matched, "the member matcher must retain only the nonaggregate filter")
+	matched, err = root.aggregates[1].matcher.Match(evaluation)
+	require.NoError(t, err)
+	require.True(t, matched)
+	evaluation.Fields[root.aggregates[1].evalIndex] = int64(5)
+	matched, err = root.aggregates[1].matcher.Match(evaluation)
+	require.NoError(t, err)
+	require.False(t, matched, "the alias HAVING matcher must bind to the aggregate evaluation slot")
+}
+
+func TestCompileGroupProjectionAliasesAndMemberFilter(t *testing.T) {
+	source := compilerSource()
+	source.Fields = append(source.Fields,
+		client.CollectionFieldDescription{Name: "region", Kind: client.FieldKind_NILLABLE_STRING},
+	)
+	members := client.CollectionVersion{
+		Name: "MemberOutput", VersionID: "member-output-v1", CollectionID: "member-output", IsActive: true,
+		Fields: []client.CollectionFieldDescription{
+			{Name: request.DocIDFieldName, Kind: client.FieldKind_DocID},
+			{Name: "label", Kind: client.FieldKind_STRING},
+		},
+	}
+	query := request.Select{
+		Field: request.Field{Name: source.Name},
+		ChildSelect: request.ChildSelect{Fields: []request.Selection{
+			&request.Field{Name: "region"},
+			&request.Select{
+				Field: request.Field{Name: request.GroupFieldName, Alias: immutable.Some("members")},
+				ChildSelect: request.ChildSelect{Fields: []request.Selection{
+					&request.Field{Name: "name", Alias: immutable.Some("label")},
+				}},
+				Filterable: request.Filterable{Filter: immutable.Some(request.Filter{Conditions: map[string]any{
+					"age": map[string]any{"_gt": int64(18)},
+				}})},
+			},
+		}},
+		Groupable: request.Groupable{GroupBy: immutable.Some(request.GroupBy{Fields: []string{"region"}})},
+	}
+	view := compilerView(query)
+	view.Fields = []client.CollectionFieldDescription{
+		{Name: request.DocIDFieldName, Kind: client.FieldKind_DocID},
+		{Name: "region", Kind: client.FieldKind_NILLABLE_STRING},
+		{Name: "members", Kind: client.NewCollectionKind(members.CollectionID, true)},
+	}
+
+	plan, err := Compile(view, map[string]client.CollectionVersion{
+		source.Name:       source,
+		members.VersionID: members,
+	}, nil)
+	require.NoError(t, err)
+	root := plan.Roles[rootSourceID]
+	require.Equal(t, []int{2, 3, 6}, root.projection)
+	require.Len(t, root.groups, 1)
+	group := root.groups[0]
+	require.Equal(t, "members", group.responseName)
+	require.Equal(t, []int{2}, group.destinationIndexes)
+	require.Equal(t, members, group.outputSchema)
+	require.Equal(t, []fieldAssignment{{sourceIndex: 3, destinationIndex: 1}}, group.output)
+
+	member := core.Doc{Fields: make(core.DocFields, len(source.Fields))}
+	member.Fields[2] = int64(19)
+	matched, err := group.matcher.Match(member)
+	require.NoError(t, err)
+	require.True(t, matched)
+	member.Fields[2] = int64(18)
+	matched, err = group.matcher.Match(member)
+	require.NoError(t, err)
+	require.False(t, matched)
+}
+
+func TestCompileSelectedAndAggregateRelationsUseIndependentOccurrences(t *testing.T) {
+	view, sources, parent, child, relationName := relationCompilerFixture(true)
+	query := request.Select{
+		Field: request.Field{Name: parent.Name},
+		ChildSelect: request.ChildSelect{Fields: []request.Selection{
+			&request.Select{
+				Field:       request.Field{Name: relationName},
+				ChildSelect: request.ChildSelect{Fields: []request.Selection{&request.Field{Name: "title"}}},
+				Filterable: request.Filterable{Filter: immutable.Some(request.Filter{Conditions: map[string]any{
+					"title": map[string]any{"_eq": "visible"},
+				}})},
+			},
+			&request.Aggregate{
+				Field: request.Field{Name: request.CountFieldName, Alias: immutable.Some("contributionCount")},
+				Targets: []*request.AggregateTarget{
+					{
+						HostName: relationName,
+						Filterable: request.Filterable{Filter: immutable.Some(request.Filter{Conditions: map[string]any{
+							"title": map[string]any{"_eq": "contribution"},
+						}})},
+					},
+					{
+						HostName: relationName,
+						Filterable: request.Filterable{Filter: immutable.Some(request.Filter{Conditions: map[string]any{
+							"title": map[string]any{"_eq": "other"},
+						}})},
+					},
+				},
+			},
+		}},
+	}
+	view.Query = immutable.Some(client.QuerySource{Query: query})
+	view.Fields = append(view.Fields,
+		client.CollectionFieldDescription{Name: "contributionCount", Kind: client.FieldKind_INT},
+	)
+	sources[parent.Name] = parent
+	sources[child.VersionID] = child
+
+	plan, err := Compile(view, sources, nil)
+	require.NoError(t, err)
+	selectedID := selectedRoleID(rootSourceID, 0, relationName)
+	aggregateID := aggregateRoleID(rootSourceID, 1, 0, relationName)
+	secondAggregateID := aggregateRoleID(rootSourceID, 1, 1, relationName)
+	require.Equal(t, dataflow.SourceID("root/a1:t0:8:children"), aggregateID)
+	require.Equal(t, dataflow.SourceID("root/a1:t1:8:children"), secondAggregateID)
+	require.Contains(t, plan.Roles, selectedID)
+	require.Contains(t, plan.Roles, aggregateID)
+	require.Contains(t, plan.Roles, secondAggregateID)
+	require.NotEqual(t, selectedID, aggregateID)
+	selectedEdge := plan.edges[relationEdgeID("e:"+string(selectedID))]
+	aggregateEdge := plan.edges[relationEdgeID("e:"+string(aggregateID))]
+	secondAggregateEdge := plan.edges[relationEdgeID("e:"+string(secondAggregateID))]
+	require.False(t, selectedEdge.hidden)
+	require.True(t, aggregateEdge.hidden)
+	require.True(t, secondAggregateEdge.hidden)
+	require.NotEqual(t, selectedEdge.id, aggregateEdge.id)
+	require.NotEqual(t, aggregateEdge.id, secondAggregateEdge.id)
+	require.Equal(t, []relationEdgeID{aggregateEdge.id, secondAggregateEdge.id}, []relationEdgeID{
+		plan.Roles[rootSourceID].aggregates[0].targets[0].edge,
+		plan.Roles[rootSourceID].aggregates[0].targets[1].edge,
+	})
+
+	visibleChild := core.Doc{Fields: make(core.DocFields, len(child.Fields))}
+	visibleChild.Fields[2] = "visible"
+	matched, err := plan.Roles[selectedID].matcher.Match(visibleChild)
+	require.NoError(t, err)
+	require.True(t, matched)
+	matched, err = plan.Roles[rootSourceID].aggregates[0].targets[0].matcher.Match(visibleChild)
+	require.NoError(t, err)
+	require.False(t, matched)
+
+	secondSources := map[string]client.CollectionVersion{
+		child.VersionID: child,
+		parent.Name:     parent,
+		"output":        sources["child-output-v1"],
+	}
+	second, err := Compile(view, secondSources, nil)
+	require.NoError(t, err)
+	require.Equal(t, plan.Fingerprint, second.Fingerprint)
+	require.Equal(t, plan.Circuit.Order, second.Circuit.Order)
+	require.Equal(t, plan.Roles[rootSourceID].children, second.Roles[rootSourceID].children)
 }
 
 func relationCompilerFixture(childCarries bool) (
