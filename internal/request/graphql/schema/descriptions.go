@@ -205,7 +205,8 @@ The group field may be used to return a set of records belonging to the group.
 Indicates as to whether or not this document has been deleted.
 `
 	versionFieldDescription string = `
-Returns the head commit for this document.
+Returns the commit chain for this document, containing every commit in the
+document's Merkle DAG from the head commit(s) back to the genesis commit.
 `
 
 	encryptArgDescription string = `
