@@ -165,7 +165,8 @@ type Author {
     _docID: ID
     """
     
-    Returns the head commit for this document.
+    Returns the commit chain for this document, containing every commit in the
+    document's Merkle DAG from the head commit(s) back to the genesis commit.
 
     """
     _version: [Commit]
@@ -643,7 +644,8 @@ type Book {
     _docID: ID
     """
     
-    Returns the head commit for this document.
+    Returns the commit chain for this document, containing every commit in the
+    document's Merkle DAG from the head commit(s) back to the genesis commit.
 
     """
     _version: [Commit]
