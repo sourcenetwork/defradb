@@ -29,6 +29,29 @@ import (
 	"github.com/sourcenetwork/defradb/internal/datastore"
 )
 
+func buildBadgerOptions(path string, opts *options.NodeStoreOptions) badgerds.Options {
+	badgerOpts := badgerds.DefaultOptions(path)
+	badgerOpts.InMemory = opts.BadgerInMemory
+	badgerOpts.ValueLogFileSize = opts.BadgerFileSize
+	badgerOpts.EncryptionKey = opts.BadgerEncryptionKey
+	badgerOpts.ValueThreshold = 1 << 8
+	badgerOpts.Compression = badgeropts.ZSTD
+	badgerOpts.ZSTDCompressionLevel = 1
+	// Enable Lmax-to-Lmax compaction so monotonic range deletions (e.g. height pruning of
+	// oldest DocShortID / blockNumber index / headstore ranges) do not leave tombstones
+	// stranded in the bottom LSM level indefinitely.
+	badgerOpts.LmaxCompaction = true
+
+	if len(opts.BadgerEncryptionKey) > 0 {
+		// Having a cache improves the performance.
+		// Otherwise, your reads would be very slow while encryption is enabled.
+		// https://dgraph.io/docs/badger/get-started/#encryption-mode
+		badgerOpts.IndexCacheSize = 100 << 20
+	}
+
+	return badgerOpts
+}
+
 func init() {
 	constructor := func(ctx context.Context, opts *options.NodeStoreOptions) (corekv.TxnStore, error) {
 		var path string
@@ -37,20 +60,7 @@ func init() {
 			path = opts.Path
 		}
 
-		badgerOpts := badgerds.DefaultOptions(path)
-		badgerOpts.InMemory = opts.BadgerInMemory
-		badgerOpts.ValueLogFileSize = opts.BadgerFileSize
-		badgerOpts.EncryptionKey = opts.BadgerEncryptionKey
-		badgerOpts.ValueThreshold = 1 << 8
-		badgerOpts.Compression = badgeropts.ZSTD
-		badgerOpts.ZSTDCompressionLevel = 1
-
-		if len(opts.BadgerEncryptionKey) > 0 {
-			// Having a cache improves the performance.
-			// Otherwise, your reads would be very slow while encryption is enabled.
-			// https://dgraph.io/docs/badger/get-started/#encryption-mode
-			badgerOpts.IndexCacheSize = 100 << 20
-		}
+		badgerOpts := buildBadgerOptions(path, opts)
 
 		// Value log GC is unsupported for in-memory stores, so only persistent
 		// stores get the GC wrapper.
@@ -82,8 +92,9 @@ const (
 	// valueLogGCInterval is how often value log GC runs on a persistent store.
 	valueLogGCInterval = 5 * time.Minute
 	// valueLogGCDiscardRatio is the fraction of a value log file that must be
-	// reclaimable before badger rewrites it.
-	valueLogGCDiscardRatio = 0.1
+	// reclaimable before badger rewrites it. Badger recommends 0.5 to cap GC write
+	// amplification at 2x (0.1 can trigger up to 10x live-data rewrites under pruning).
+	valueLogGCDiscardRatio = 0.5
 
 	// defaultOrphanBlockGCInterval is how often the orphan block sweep runs.
 	defaultOrphanBlockGCInterval = 5 * time.Minute
