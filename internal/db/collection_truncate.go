@@ -12,7 +12,6 @@ package db
 
 import (
 	"context"
-	"encoding/binary"
 
 	"github.com/ipfs/go-cid"
 	ipld "github.com/ipfs/go-ipld-format"
@@ -230,7 +229,7 @@ func (c *collection) hardDeleteDocKeysAndHeadstore(
 				// when the datastore read-locks are released.
 				if key.DocShortID != 0 {
 					if _, done := deletedDocIDs[key.DocShortID]; !done {
-						err = c.hardDeleteDocumentBlocks(ctx, systemstore, key.DocShortID, true, nil)
+						err = c.hardDeleteDocumentBlocks(ctx, systemstore, key.DocShortID)
 						if err != nil {
 							return err
 						}
@@ -333,8 +332,6 @@ func (c *collection) hardDeleteDocumentBlocks(
 	ctx context.Context,
 	systemstore corekv.ReaderWriter,
 	docShortID uint64,
-	hasEncBlocks bool,
-	prunedOwners map[string]struct{},
 ) error {
 	headstore := datastore.NewMultistore(c.db.rootstore, c.db.lockSet, c.db.blockStoreChunkSize).Headstore()
 	docID, _, err := id.GetDocIDFromStore(ctx, systemstore, docShortID)
@@ -355,15 +352,14 @@ func (c *collection) hardDeleteDocumentBlocks(
 		}
 
 		iter, err := headstore.Iterator(ctx, corekv.IterOptions{
-			Prefix: prefix.Bytes(),
+			Prefix:   prefix.Bytes(),
+			KeysOnly: true,
 		})
 		if err != nil {
 			return NewErrCreateTruncateIterator(err)
 		}
 
 		keysToDelete = keysToDelete[:0]
-		// Whether every head listed is a create block: height 1, so no earlier versions.
-		writtenOnce := true
 
 		for i := 0; i < hardDeleteChunkSize; i++ {
 			hasNext, err := iter.Next()
@@ -380,15 +376,6 @@ func (c *collection) hardDeleteDocumentBlocks(
 				return errors.Join(err, iter.Close())
 			}
 
-			if writtenOnce {
-				value, err := iter.Value()
-				if err != nil {
-					return errors.Join(err, iter.Close())
-				}
-				height, n := binary.Uvarint(value)
-				writtenOnce = n > 0 && height == 1
-			}
-
 			keysToDelete = append(keysToDelete, key)
 		}
 
@@ -397,23 +384,8 @@ func (c *collection) hardDeleteDocumentBlocks(
 			return err
 		}
 
-		skipWalk := false
-		var prefetchedCID cid.Cid
-		var prefetchedLinks *coreblock.BlockLinks
-		if !hasEncBlocks && writtenOnce && !hasMore && len(keysToDelete) > 0 {
-			var err error
-			skipWalk, prefetchedCID, prefetchedLinks, err = c.checkFastDeleteBlocks(ctx, keysToDelete)
-			if err != nil {
-				return NewErrTruncateDeleteBlocks(err, prefetchedCID.String())
-			}
-		}
-
 		for _, key := range keysToDelete {
-			var pre *coreblock.BlockLinks
-			if !skipWalk && prefetchedLinks != nil && key.Cid.Equals(prefetchedCID) {
-				pre = prefetchedLinks
-			}
-			err = c.deleteBlocks(ctx, systemstore, docID, key.Cid, prunedOwners, visited, skipWalk, pre)
+			err = c.deleteBlocks(ctx, systemstore, docID, key.Cid, nil, visited, false, nil)
 			if err != nil {
 				return NewErrTruncateDeleteBlocks(err, key.Cid.String())
 			}
@@ -511,30 +483,16 @@ func (c *collection) hardDeleteCollectionBlocks(
 	return nil
 }
 
-// checkFastDeleteBlocks verifies whether a height-1 document can safely delete its
+// checkFastDeleteBlocksWithStore verifies whether a height-1 document can safely delete its
 // headstore blocks without reading every field block. It reads only the single composite
-// block (via a read-only snapshot) and checks that:
+// block from blockstore (via readCtx) and checks that:
 //   - there is a single composite head with no parent heads, no signature, and no encryption
-//   - the node holds no encryption blocks (field-level encryption only links on field blocks)
 //   - every link from the composite block is already present in the document's field heads
 //     (so unknown-field blocks from schema drift fall back to the full walk)
 //
-// When returning false after reading the composite block, it returns the decoded links so the
-// fallback walk does not need to read that block a second time.
-func (c *collection) checkFastDeleteBlocks(
-	ctx context.Context,
-	headKeys []keys.HeadstoreDocKey,
-) (bool, cid.Cid, *coreblock.BlockLinks, error) {
-	readTxn, err := c.db.NewTxn(true)
-	if err != nil {
-		return false, cid.Undef, nil, err
-	}
-	defer readTxn.Discard()
-	readCtx := InitContext(ctx, readTxn)
-	blockstore := datastore.BlockstoreFrom(c.db.rootstore, c.db.blockStoreChunkSize)
-	return checkFastDeleteBlocksWithStore(readCtx, blockstore, headKeys)
-}
-
+// Callers must also confirm the node holds no encryption blocks (field-level encryption only
+// links on field blocks). When returning false after reading the composite block, it returns
+// the decoded links so the fallback walk does not need to read that block a second time.
 func checkFastDeleteBlocksWithStore(
 	readCtx context.Context,
 	blockstore datastore.Blockstore,
