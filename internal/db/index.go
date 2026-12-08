@@ -377,12 +377,64 @@ func (index *collectionSimpleIndex) Update(
 	return nil
 }
 
+// purgeableIndex is implemented by collection indexes that can compute their datastore keys
+// directly from decoded field values during read-only purge planning without mutating txn.
+type purgeableIndex interface {
+	collectPurgeKeys(
+		shortID uint32,
+		docShortID uint64,
+		fieldValues map[string]client.NormalValue,
+		out *[][]byte,
+	) error
+}
+
+func (index *collectionBaseIndex) generatePurgeKeys(
+	shortID uint32,
+	docShortID uint64,
+	appendDocShortID bool,
+	fieldValues map[string]client.NormalValue,
+	processKey func(keys.IndexDataStoreKey) error,
+) error {
+	fields := make([]keys.IndexedField, len(index.fieldsDescs))
+	for i, fd := range index.fieldsDescs {
+		val := fieldValues[fd.Name]
+		if val == nil {
+			var err error
+			val, err = client.NewNormalNil(fd.Kind)
+			if err != nil {
+				return err
+			}
+		}
+		fields[i] = keys.IndexedField{
+			Value:      val,
+			Descending: index.desc.Fields[i].Descending,
+		}
+	}
+	baseKey := keys.NewIndexDataStoreKey(shortID, index.desc.ID, index.epoch, fields)
+	if appendDocShortID {
+		baseKey.DocShortID = docShortID
+	}
+	return index.generateKeysForFieldAndProcess(0, baseKey, processKey)
+}
+
 func (index *collectionSimpleIndex) Delete(
 	ctx context.Context,
 	doc *client.Document,
 ) error {
 	return index.generateKeysAndProcess(ctx, doc, true, func(key keys.IndexDataStoreKey) error {
 		return index.deleteIndexKey(ctx, key)
+	})
+}
+
+func (index *collectionSimpleIndex) collectPurgeKeys(
+	shortID uint32,
+	docShortID uint64,
+	fieldValues map[string]client.NormalValue,
+	out *[][]byte,
+) error {
+	return index.generatePurgeKeys(shortID, docShortID, true, fieldValues, func(key keys.IndexDataStoreKey) error {
+		*out = append(*out, key.Bytes())
+		return nil
 	})
 }
 
@@ -525,6 +577,22 @@ func (index *collectionUniqueIndex) Delete(
 		if err != nil {
 			return NewErrDeleteIndexKey(err)
 		}
+		return nil
+	})
+}
+
+func (index *collectionUniqueIndex) collectPurgeKeys(
+	shortID uint32,
+	docShortID uint64,
+	fieldValues map[string]client.NormalValue,
+	out *[][]byte,
+) error {
+	return index.generatePurgeKeys(shortID, docShortID, false, fieldValues, func(key keys.IndexDataStoreKey) error {
+		key, _, err := makeUniqueKeyValueRecord(key, docShortID)
+		if err != nil {
+			return err
+		}
+		*out = append(*out, key.Bytes())
 		return nil
 	})
 }

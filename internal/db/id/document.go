@@ -11,8 +11,10 @@
 package id
 
 import (
+	"bytes"
 	"context"
 	stderrors "errors"
+	"math"
 
 	"github.com/ipfs/go-cid"
 
@@ -229,6 +231,71 @@ func DeleteDocRefMappings(
 		}
 	}
 	return nil
+}
+
+// CollectDocRefMappingKeysForSorted appends all DocRef (/d/d/{docID}) and DocShortID-alias
+// (/d/r/{docShortID}/{docID}) systemstore keys for a sorted ascending slice of docShortIDs
+// using a single range-bounded KeysOnly iterator.
+func CollectDocRefMappingKeysForSorted(
+	ctx context.Context,
+	store corekv.Reader,
+	docShortIDs []uint64,
+	out *[][]byte,
+) error {
+	if len(docShortIDs) == 0 {
+		return nil
+	}
+
+	start := append(keys.NewDocShortIDToDocIDAliasKey(docShortIDs[0], "").Bytes(), '/')
+	var end []byte
+	if last := docShortIDs[len(docShortIDs)-1]; last < math.MaxUint64 {
+		end = keys.NewDocShortIDToDocIDAliasKey(last+1, "").Bytes()
+	} else {
+		end = append([]byte(keys.DOC_ID_INDEX+"/"+keys.DOC_SHORT_ID_TO_DOC_ID_ALIAS), '/'+1)
+	}
+
+	iter, err := store.Iterator(ctx, corekv.IterOptions{
+		Start:    start,
+		End:      end,
+		KeysOnly: true,
+	})
+	if err != nil {
+		return err
+	}
+
+	hasCur, err := iter.Next()
+	if err != nil {
+		return stderrors.Join(err, iter.Close())
+	}
+
+	for _, docShortID := range docShortIDs {
+		if docShortID == 0 || !hasCur {
+			continue
+		}
+		prefix := append(keys.NewDocShortIDToDocIDAliasKey(docShortID, "").Bytes(), '/')
+		if bytes.Compare(iter.Key(), prefix) < 0 {
+			hasCur, err = iter.Seek(prefix)
+			if err != nil {
+				return stderrors.Join(err, iter.Close())
+			}
+			if !hasCur {
+				break
+			}
+		}
+		for hasCur && bytes.HasPrefix(iter.Key(), prefix) {
+			curKey := iter.Key()
+			if docIDBytes := curKey[len(prefix):]; len(docIDBytes) > 0 {
+				*out = append(*out, keys.NewDocIDToDocRefKey(string(docIDBytes)).Bytes())
+			}
+			*out = append(*out, bytes.Clone(curKey))
+			hasCur, err = iter.Next()
+			if err != nil {
+				return stderrors.Join(err, iter.Close())
+			}
+		}
+	}
+
+	return iter.Close()
 }
 
 func deleteKeyIfExists(ctx context.Context, store corekv.ReaderWriter, key []byte) error {
