@@ -12,11 +12,16 @@ package db
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/binary"
+	"math"
+	"slices"
+	"strconv"
 	"strings"
 
 	badgerds "github.com/dgraph-io/badger/v4"
+	"github.com/fxamacker/cbor/v2"
 	"github.com/ipfs/go-cid"
 
 	"github.com/sourcenetwork/corekv"
@@ -25,8 +30,10 @@ import (
 	"github.com/sourcenetwork/defradb/client"
 	"github.com/sourcenetwork/defradb/client/options"
 	"github.com/sourcenetwork/defradb/errors"
+	"github.com/sourcenetwork/defradb/internal/core"
 	coreblock "github.com/sourcenetwork/defradb/internal/core/block"
 	"github.com/sourcenetwork/defradb/internal/datastore"
+	"github.com/sourcenetwork/defradb/internal/db/base"
 	"github.com/sourcenetwork/defradb/internal/db/blockowner"
 	"github.com/sourcenetwork/defradb/internal/db/id"
 	"github.com/sourcenetwork/defradb/internal/keys"
@@ -51,6 +58,13 @@ type purgePlan struct {
 	blockCIDs       []cid.Cid
 }
 
+// resolvedPurgeDoc is one existing, deduplicated document in a purge chunk.
+type resolvedPurgeDoc struct {
+	docIDStr   string
+	docShortID uint64
+	isDeleted  bool
+}
+
 // chunkPurger holds shared per-chunk state for two-phase read-then-write purging.
 type chunkPurger struct {
 	c            *collection
@@ -66,6 +80,71 @@ type chunkPurger struct {
 	blockstore   datastore.Blockstore
 	prunedOwners map[string]struct{}
 	plan         purgePlan
+}
+
+// prefixCursor steps monotonically through sorted keys or prefixes on one corekv.Iterator.
+type prefixCursor struct {
+	iter corekv.Iterator
+	key  []byte
+	ok   bool
+}
+
+func newPrefixCursor(ctx context.Context, store corekv.Reader, opts corekv.IterOptions) (*prefixCursor, error) {
+	iter, err := store.Iterator(ctx, opts)
+	if err != nil {
+		return nil, NewErrCreateTruncateIterator(err)
+	}
+	cur := &prefixCursor{iter: iter}
+	if err := cur.next(); err != nil {
+		return nil, errors.Join(err, iter.Close())
+	}
+	return cur, nil
+}
+
+func (c *prefixCursor) next() error {
+	var err error
+	c.ok, err = c.iter.Next()
+	if err != nil {
+		return err
+	}
+	if c.ok {
+		c.key = c.iter.Key()
+	}
+	return nil
+}
+
+func (c *prefixCursor) seekTo(target []byte) error {
+	if !c.ok || bytes.Compare(c.key, target) >= 0 {
+		return nil
+	}
+	var err error
+	c.ok, err = c.iter.Seek(target)
+	if err != nil {
+		return err
+	}
+	if c.ok {
+		c.key = c.iter.Key()
+	}
+	return nil
+}
+
+func (c *prefixCursor) forEachWithPrefix(prefix []byte, fn func(key []byte) error) error {
+	if err := c.seekTo(prefix); err != nil {
+		return err
+	}
+	for c.ok && bytes.HasPrefix(c.key, prefix) {
+		if err := fn(c.key); err != nil {
+			return err
+		}
+		if err := c.next(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (c *prefixCursor) close() error {
+	return c.iter.Close()
 }
 
 // PurgeByDocIDs permanently removes all state for the given documents from this node:
@@ -132,8 +211,8 @@ func (c *collection) purgeSlice(ctx context.Context, docIDs []client.DocID, prun
 }
 
 // purgeChunk purges docIDs within a single transaction using two phases:
-// Phase 1 collects all keys and block CIDs to delete using a shared read-only snapshot,
-// then Phase 2 applies all deletes without opening any iterators on the write transaction.
+// Phase 1 collects all keys and block CIDs to delete using sorted range-bounded iterators
+// over a shared read snapshot, then Phase 2 applies pure writes with zero iterators opened.
 func (c *collection) purgeChunk(ctx context.Context, docIDs []client.DocID, pruneHistory bool) error {
 	ctx, txn, err := ensureContextTxn(ctx, c.db, false)
 	if err != nil {
@@ -177,38 +256,67 @@ func (c *collection) purgeChunk(ctx context.Context, docIDs []client.DocID, prun
 		headstore:    stores.Headstore(),
 		systemstore:  stores.Systemstore(),
 		blockstore:   stores.Blockstore(),
-		plan: purgePlan{
-			datastoreKeys:   make([][]byte, 0, len(docIDs)*16),
-			headstoreKeys:   make([][]byte, 0, len(docIDs)*4),
-			systemstoreKeys: make([][]byte, 0, len(docIDs)*6),
-		},
+	}
+
+	docs, err := p.resolveSortedDocs(docIDs)
+	if err != nil {
+		return err
+	}
+	if len(docs) == 0 {
+		return txn.Commit()
+	}
+
+	p.plan = purgePlan{
+		deletedDocs:     int64(len(docs)),
+		datastoreKeys:   make([][]byte, 0, len(docs)*16),
+		headstoreKeys:   make([][]byte, 0, len(docs)*4),
+		systemstoreKeys: make([][]byte, 0, len(docs)*6),
 	}
 	if pruneHistory {
 		p.prunedOwners = make(map[string]struct{})
-		p.plan.blockCIDs = make([]cid.Cid, 0, len(docIDs)*4)
+		p.plan.blockCIDs = make([]cid.Cid, 0, len(docs)*4)
 		p.hasEncBlocks, err = datastore.HasEncryptionBlocks(readCtx, c.db.rootstore)
 		if err != nil {
 			return err
 		}
 	}
 
-	// Phase 1: read-only planning — zero writes to txn while scanning.
-	seenDocs := make(map[uint64]struct{}, len(docIDs))
-	for _, docID := range docIDs {
-		if err := p.planOneDoc(docID, seenDocs); err != nil {
+	hasDeleted, err := p.scanPrimaryKeys(docs)
+	if err != nil {
+		return err
+	}
+	if err := p.scanValueAndIndexKeys(docs); err != nil {
+		return err
+	}
+	if err := p.scanDatastorePrefix(keys.PriorityKey, docs, false); err != nil {
+		return err
+	}
+	if hasDeleted {
+		if err := p.scanDatastorePrefix(keys.DeletedKey, docs, true); err != nil {
 			return err
 		}
 	}
+	if err := p.planHeadstoreAndBlocks(docs); err != nil {
+		return err
+	}
 
-	// Phase 2: write-only execution — zero iterators opened after the first delete.
+	docShortIDs := make([]uint64, len(docs))
+	for i, d := range docs {
+		docShortIDs[i] = d.docShortID
+		p.plan.systemstoreKeys = append(p.plan.systemstoreKeys, keys.NewDocShortIDToDocIDKey(d.docShortID).Bytes())
+	}
+	if err := id.CollectDocRefMappingKeysForSorted(
+		p.planCtx, p.systemstore, docShortIDs, &p.plan.systemstoreKeys,
+	); err != nil {
+		return err
+	}
+
 	return p.applyAndCommit(txn)
 }
 
 func (p *chunkPurger) applyAndCommit(txn *Txn) error {
-	if p.plan.deletedDocs > 0 {
-		deleted := p.plan.deletedDocs
-		txn.OnSuccess(func() { p.c.db.stats.deleted.Add(deleted) })
-	}
+	deleted := p.plan.deletedDocs
+	txn.OnSuccess(func() { p.c.db.stats.deleted.Add(deleted) })
 
 	for _, k := range p.plan.datastoreKeys {
 		if err := p.rawDS.Delete(p.writeCtx, k); err != nil {
@@ -234,66 +342,376 @@ func (p *chunkPurger) applyAndCommit(txn *Txn) error {
 	return txn.Commit()
 }
 
-func (p *chunkPurger) planOneDoc(docID client.DocID, seenDocs map[uint64]struct{}) error {
-	docIDStr := docID.String()
-	docShortID, found, err := id.GetDocShortIDFromStore(p.planCtx, p.systemstore, p.shortID, docIDStr)
+func (p *chunkPurger) resolveSortedDocs(docIDs []client.DocID) ([]resolvedPurgeDoc, error) {
+	seen := make(map[uint64]struct{}, len(docIDs))
+	docs := make([]resolvedPurgeDoc, 0, len(docIDs))
+	for _, docID := range docIDs {
+		docIDStr := docID.String()
+		docShortID, found, err := id.GetDocShortIDFromStore(p.planCtx, p.systemstore, p.shortID, docIDStr)
+		if err != nil {
+			return nil, err
+		}
+		if !found {
+			continue
+		}
+		if _, dup := seen[docShortID]; dup {
+			continue
+		}
+		seen[docShortID] = struct{}{}
+		docs = append(docs, resolvedPurgeDoc{
+			docIDStr:   docIDStr,
+			docShortID: docShortID,
+		})
+	}
+	slices.SortFunc(docs, func(a, b resolvedPurgeDoc) int {
+		return cmp.Compare(a.docShortID, b.docShortID)
+	})
+	return docs, nil
+}
+
+func (p *chunkPurger) scanPrimaryKeys(docs []resolvedPurgeDoc) (bool, error) {
+	start := keys.PrimaryDataStoreKey{CollectionShortID: p.shortID, DocShortID: docs[0].docShortID}.Bytes()
+	var end []byte
+	if last := docs[len(docs)-1].docShortID; last < math.MaxUint64 {
+		end = keys.PrimaryDataStoreKey{CollectionShortID: p.shortID, DocShortID: last + 1}.Bytes()
+	} else {
+		end = append(keys.PrimaryDataStoreKey{CollectionShortID: p.shortID, DocShortID: last}.Bytes(), 0x00)
+	}
+
+	cur, err := newPrefixCursor(p.planCtx, p.rawDS, corekv.IterOptions{Start: start, End: end})
+	if err != nil {
+		return false, err
+	}
+
+	hasDeleted := false
+	for i := range docs {
+		pkBytes := keys.PrimaryDataStoreKey{CollectionShortID: p.shortID, DocShortID: docs[i].docShortID}.Bytes()
+		p.plan.datastoreKeys = append(p.plan.datastoreKeys, pkBytes)
+
+		if err := cur.seekTo(pkBytes); err != nil {
+			return false, errors.Join(err, cur.close())
+		}
+		if cur.ok && bytes.Equal(cur.key, pkBytes) {
+			val, err := cur.iter.Value()
+			if err != nil {
+				return false, errors.Join(err, cur.close())
+			}
+			if bytes.Equal(val, []byte{base.DeletedObjectMarker}) {
+				docs[i].isDeleted = true
+				hasDeleted = true
+			}
+			if err := cur.next(); err != nil {
+				return false, errors.Join(err, cur.close())
+			}
+		}
+	}
+	return hasDeleted, cur.close()
+}
+
+func (p *chunkPurger) buildIndexedFieldMap() (map[string]client.CollectionFieldDescription, bool, error) {
+	if len(p.c.indexes) == 0 {
+		return nil, false, nil
+	}
+	byShortID := make(map[string]client.CollectionFieldDescription, len(p.c.indexes))
+	seen := make(map[string]struct{}, len(p.c.indexes))
+	for _, idx := range p.c.indexes {
+		if _, ok := idx.(purgeableIndex); !ok {
+			return nil, true, nil
+		}
+		for _, idxField := range idx.Description().Fields {
+			if _, ok := seen[idxField.Name]; ok {
+				continue
+			}
+			seen[idxField.Name] = struct{}{}
+			fd, found := p.c.Version().GetFieldByName(idxField.Name)
+			// Fall back to getInternal for objects, blobs, and JSON (core.NormalizeFieldValue
+			// returns plain Go scalars for top-level JSON scalars rather than client.JSON).
+			if !found || fd.FieldID == "" || fd.Kind.IsObject() ||
+				fd.Kind == client.FieldKind_BLOB || fd.Kind == client.FieldKind_NILLABLE_BLOB ||
+				fd.Kind == client.FieldKind_JSON || fd.Kind == client.FieldKind_NILLABLE_JSON {
+				return nil, true, nil
+			}
+			fShortID, err := id.GetShortFieldID(p.writeCtx, p.shortID, fd.FieldID)
+			if err != nil {
+				return nil, false, err
+			}
+			if fShortID == 0 {
+				return nil, true, nil
+			}
+			byShortID[strconv.FormatUint(uint64(fShortID), 10)] = fd
+		}
+	}
+	return byShortID, false, nil
+}
+
+func decodeIndexedFieldValue(fd client.CollectionFieldDescription, raw []byte) (client.NormalValue, error) {
+	if len(raw) == 0 || bytes.Equal(raw, client.CborNil) {
+		return client.NewNormalNil(fd.Kind)
+	}
+	var rawVal any
+	if err := cbor.Unmarshal(raw, &rawVal); err != nil {
+		return nil, err
+	}
+	norm, err := core.NormalizeFieldValue(fd, rawVal)
+	if err != nil {
+		return nil, err
+	}
+	if norm == nil {
+		return client.NewNormalNil(fd.Kind)
+	}
+	return client.NewNormalValue(norm)
+}
+
+func (p *chunkPurger) datastoreRangeBounds(itype keys.InstanceType, docs []resolvedPurgeDoc) ([]byte, []byte) {
+	start := append(keys.DataStoreKey{
+		CollectionShortID: p.shortID,
+		InstanceType:      itype,
+		DocShortID:        docs[0].docShortID,
+	}.Bytes(), '/')
+	if last := docs[len(docs)-1].docShortID; last < math.MaxUint64 {
+		end := keys.DataStoreKey{
+			CollectionShortID: p.shortID,
+			InstanceType:      itype,
+			DocShortID:        last + 1,
+		}.Bytes()
+		return start, end
+	}
+	end := keys.DataStoreKey{CollectionShortID: p.shortID, InstanceType: itype}.PrefixEnd().Bytes()
+	return start, end
+}
+
+func (p *chunkPurger) scanValueAndIndexKeys(docs []resolvedPurgeDoc) error {
+	indexedByShortID, forceSlowIndex, err := p.buildIndexedFieldMap()
 	if err != nil {
 		return err
 	}
-	if !found {
-		return nil
-	}
-	if _, dup := seenDocs[docShortID]; dup {
-		return nil
-	}
-	seenDocs[docShortID] = struct{}{}
-	p.plan.deletedDocs++
+	hasIndexes := len(p.c.indexes) > 0
+	needValues := hasIndexes && !forceSlowIndex
 
-	if err := p.planIndexedDocWithID(docShortID); err != nil {
+	start, end := p.datastoreRangeBounds(keys.ValueKey, docs)
+	cur, err := newPrefixCursor(p.planCtx, p.rawDS, corekv.IterOptions{
+		Start:    start,
+		End:      end,
+		KeysOnly: !needValues,
+	})
+	if err != nil {
 		return err
 	}
 
-	p.plan.datastoreKeys = append(p.plan.datastoreKeys, keys.PrimaryDataStoreKey{
-		CollectionShortID: p.shortID,
-		DocShortID:        docShortID,
-	}.Bytes())
-	for _, itype := range []keys.InstanceType{keys.ValueKey, keys.PriorityKey, keys.DeletedKey} {
+	currentVersionBytes := []byte(p.c.Version().VersionID)
+	indexedVals := make(map[string]client.NormalValue, len(indexedByShortID))
+	var slowFallbackDocs []resolvedPurgeDoc
+
+	for _, doc := range docs {
 		prefix := append(keys.DataStoreKey{
 			CollectionShortID: p.shortID,
-			InstanceType:      itype,
-			DocShortID:        docShortID,
+			InstanceType:      keys.ValueKey,
+			DocShortID:        doc.docShortID,
 		}.Bytes(), '/')
-		if err := collectKeysWithPrefix(p.planCtx, p.rawDS, prefix, &p.plan.datastoreKeys); err != nil {
+
+		collectIndex := needValues && !doc.isDeleted
+		if collectIndex {
+			clear(indexedVals)
+		}
+		sawVersion, versionMismatch := false, false
+
+		err := cur.forEachWithPrefix(prefix, func(key []byte) error {
+			p.plan.datastoreKeys = append(p.plan.datastoreKeys, bytes.Clone(key))
+			if !collectIndex || versionMismatch {
+				return nil
+			}
+			fieldID := string(key[len(prefix):])
+			if fieldID == keys.DATASTORE_DOC_VERSION_FIELD_ID {
+				val, err := cur.iter.Value()
+				if err != nil {
+					return err
+				}
+				sawVersion = true
+				if !bytes.Equal(val, currentVersionBytes) {
+					versionMismatch = true
+				}
+				return nil
+			}
+			fd, isIndexed := indexedByShortID[fieldID]
+			if !isIndexed {
+				return nil
+			}
+			val, err := cur.iter.Value()
+			if err != nil {
+				return err
+			}
+			if bytes.Equal(val, []byte{base.ObjectMarker}) || bytes.Equal(val, []byte{base.DeletedObjectMarker}) {
+				return nil
+			}
+			nv, err := decodeIndexedFieldValue(fd, val)
+			if err != nil {
+				versionMismatch = true
+				return nil
+			}
+			indexedVals[fd.Name] = nv
+			return nil
+		})
+		if err != nil {
+			return errors.Join(err, cur.close())
+		}
+
+		if !hasIndexes || doc.isDeleted {
+			continue
+		}
+		if forceSlowIndex || versionMismatch || !sawVersion {
+			slowFallbackDocs = append(slowFallbackDocs, doc)
+			continue
+		}
+		for _, idx := range p.c.indexes {
+			pIdx, ok := idx.(purgeableIndex)
+			if !ok {
+				slowFallbackDocs = append(slowFallbackDocs, doc)
+				break
+			}
+			if err := pIdx.collectPurgeKeys(p.shortID, doc.docShortID, indexedVals, &p.plan.datastoreKeys); err != nil {
+				return errors.Join(NewErrDeleteIndexedDoc(err, idx.Description().Name), cur.close())
+			}
+		}
+	}
+
+	if err := cur.close(); err != nil {
+		return err
+	}
+	for _, doc := range slowFallbackDocs {
+		if err := p.planIndexedDocWithID(doc.docShortID); err != nil {
 			return err
 		}
 	}
+	return nil
+}
 
-	if err := p.planDocHeadstoreAndBlocks(docIDStr, docShortID); err != nil {
+func (p *chunkPurger) scanDatastorePrefix(
+	itype keys.InstanceType,
+	docs []resolvedPurgeDoc,
+	onlyDeleted bool,
+) error {
+	start, end := p.datastoreRangeBounds(itype, docs)
+	cur, err := newPrefixCursor(p.planCtx, p.rawDS, corekv.IterOptions{
+		Start:    start,
+		End:      end,
+		KeysOnly: true,
+	})
+	if err != nil {
 		return err
 	}
 
-	p.plan.systemstoreKeys = append(p.plan.systemstoreKeys, keys.NewDocShortIDToDocIDKey(docShortID).Bytes())
-	return id.CollectDocRefMappingKeysForSorted(p.planCtx, p.systemstore, []uint64{docShortID}, &p.plan.systemstoreKeys)
-}
-
-func collectKeysWithPrefix(ctx context.Context, store corekv.Reader, prefix []byte, out *[][]byte) error {
-	iter, err := store.Iterator(ctx, corekv.IterOptions{Prefix: prefix, KeysOnly: true})
-	if err != nil {
-		return NewErrCreateTruncateIterator(err)
-	}
-	for {
-		hasNext, err := iter.Next()
+	for _, doc := range docs {
+		if onlyDeleted && !doc.isDeleted {
+			continue
+		}
+		prefix := append(keys.DataStoreKey{
+			CollectionShortID: p.shortID,
+			InstanceType:      itype,
+			DocShortID:        doc.docShortID,
+		}.Bytes(), '/')
+		err := cur.forEachWithPrefix(prefix, func(key []byte) error {
+			p.plan.datastoreKeys = append(p.plan.datastoreKeys, bytes.Clone(key))
+			return nil
+		})
 		if err != nil {
-			return errors.Join(err, iter.Close())
+			return errors.Join(err, cur.close())
 		}
-		if !hasNext {
-			break
-		}
-		*out = append(*out, bytes.Clone(iter.Key()))
 	}
-	return iter.Close()
+	return cur.close()
 }
 
+func (p *chunkPurger) planHeadstoreAndBlocks(docs []resolvedPurgeDoc) error {
+	start := append(keys.HeadstoreDocKey{DocShortID: docs[0].docShortID}.Bytes(), '/')
+	var end []byte
+	if last := docs[len(docs)-1].docShortID; last < math.MaxUint64 {
+		end = keys.HeadstoreDocKey{DocShortID: last + 1}.Bytes()
+	} else {
+		end = append([]byte(keys.HEADSTORE_DOC), '/'+1)
+	}
+
+	cur, err := newPrefixCursor(p.planCtx, p.headstore, corekv.IterOptions{
+		Start:    start,
+		End:      end,
+		KeysOnly: !p.pruneHistory,
+	})
+	if err != nil {
+		return err
+	}
+
+	type docHeads struct {
+		docID       string
+		headKeys    []keys.HeadstoreDocKey
+		writtenOnce bool
+	}
+	var toPlan []docHeads
+	if p.pruneHistory {
+		toPlan = make([]docHeads, 0, len(docs))
+	}
+
+	for _, doc := range docs {
+		prefix := append(keys.HeadstoreDocKey{DocShortID: doc.docShortID}.Bytes(), '/')
+		var headKeys []keys.HeadstoreDocKey
+		writtenOnce := true
+		err := cur.forEachWithPrefix(prefix, func(key []byte) error {
+			p.plan.headstoreKeys = append(p.plan.headstoreKeys, bytes.Clone(key))
+			if !p.pruneHistory {
+				return nil
+			}
+			hk, err := keys.NewHeadstoreDocKey(string(key))
+			if err != nil {
+				return err
+			}
+			if writtenOnce {
+				val, err := cur.iter.Value()
+				if err != nil {
+					return err
+				}
+				height, n := binary.Uvarint(val)
+				writtenOnce = n > 0 && height == 1
+			}
+			headKeys = append(headKeys, hk)
+			return nil
+		})
+		if err != nil {
+			return errors.Join(err, cur.close())
+		}
+		if p.pruneHistory && len(headKeys) > 0 {
+			toPlan = append(toPlan, docHeads{docID: doc.docIDStr, headKeys: headKeys, writtenOnce: writtenOnce})
+		}
+	}
+	if err := cur.close(); err != nil {
+		return err
+	}
+
+	for _, dh := range toPlan {
+		skipWalk := false
+		var prefetchedCID cid.Cid
+		var prefetchedLinks *coreblock.BlockLinks
+		if !p.hasEncBlocks && dh.writtenOnce {
+			skipWalk, prefetchedCID, prefetchedLinks, err = checkFastDeleteBlocksWithStore(
+				p.readCtx, p.blockstore, dh.headKeys,
+			)
+			if err != nil {
+				return NewErrTruncateDeleteBlocks(err, prefetchedCID.String())
+			}
+		}
+
+		visited := make(map[cid.Cid]struct{}, len(dh.headKeys))
+		for _, key := range dh.headKeys {
+			var pre *coreblock.BlockLinks
+			if !skipWalk && prefetchedLinks != nil && key.Cid.Equals(prefetchedCID) {
+				pre = prefetchedLinks
+			}
+			if err := p.planDeleteBlocks(dh.docID, key.Cid, visited, skipWalk, pre); err != nil {
+				return NewErrTruncateDeleteBlocks(err, key.Cid.String())
+			}
+		}
+	}
+	return nil
+}
+
+// planIndexedDocWithID is the fallback path used when a document was written under an older
+// schema version (requiring lens migration) or uses an index type not handled directly.
 func (p *chunkPurger) planIndexedDocWithID(docShortID uint64) error {
 	if len(p.c.indexes) == 0 {
 		return nil
@@ -332,76 +750,6 @@ func (p *chunkPurger) planIndexedDocWithID(docShortID uint64) error {
 		}
 		if err := pIdx.collectPurgeKeys(p.shortID, docShortID, fieldValues, &p.plan.datastoreKeys); err != nil {
 			return NewErrDeleteIndexedDoc(err, idx.Description().Name)
-		}
-	}
-	return nil
-}
-
-func (p *chunkPurger) planDocHeadstoreAndBlocks(docIDStr string, docShortID uint64) error {
-	prefix := append(keys.HeadstoreDocKey{DocShortID: docShortID}.Bytes(), '/')
-	iter, err := p.headstore.Iterator(p.planCtx, corekv.IterOptions{
-		Prefix:   prefix,
-		KeysOnly: !p.pruneHistory,
-	})
-	if err != nil {
-		return NewErrCreateTruncateIterator(err)
-	}
-
-	var headKeys []keys.HeadstoreDocKey
-	writtenOnce := true
-	for {
-		hasNext, err := iter.Next()
-		if err != nil {
-			return errors.Join(err, iter.Close())
-		}
-		if !hasNext {
-			break
-		}
-		k := iter.Key()
-		p.plan.headstoreKeys = append(p.plan.headstoreKeys, bytes.Clone(k))
-		if p.pruneHistory {
-			hk, err := keys.NewHeadstoreDocKey(string(k))
-			if err != nil {
-				return errors.Join(err, iter.Close())
-			}
-			if writtenOnce {
-				val, err := iter.Value()
-				if err != nil {
-					return errors.Join(err, iter.Close())
-				}
-				height, n := binary.Uvarint(val)
-				writtenOnce = n > 0 && height == 1
-			}
-			headKeys = append(headKeys, hk)
-		}
-	}
-	if err := iter.Close(); err != nil {
-		return err
-	}
-	if !p.pruneHistory || len(headKeys) == 0 {
-		return nil
-	}
-
-	skipWalk := false
-	var prefetchedCID cid.Cid
-	var prefetchedLinks *coreblock.BlockLinks
-	if !p.hasEncBlocks && writtenOnce {
-		skipWalk, prefetchedCID, prefetchedLinks, err = checkFastDeleteBlocksWithStore(
-			p.readCtx, p.blockstore, headKeys,
-		)
-		if err != nil {
-			return NewErrTruncateDeleteBlocks(err, prefetchedCID.String())
-		}
-	}
-
-	visited := make(map[cid.Cid]struct{}, len(headKeys))
-	for _, key := range headKeys {
-		var pre *coreblock.BlockLinks
-		if !skipWalk && prefetchedLinks != nil && key.Cid.Equals(prefetchedCID) {
-			pre = prefetchedLinks
-		}
-		if err := p.planDeleteBlocks(docIDStr, key.Cid, visited, skipWalk, pre); err != nil {
-			return NewErrTruncateDeleteBlocks(err, key.Cid.String())
 		}
 	}
 	return nil

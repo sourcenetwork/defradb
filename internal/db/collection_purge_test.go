@@ -641,3 +641,357 @@ func TestPurgeByDocIDsPruneHistoryRemovesFieldEncryptedBlocks(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, owned, "encryption block owner edge must be deleted")
 }
+
+// TestPurgeByDocIDsRemovesSoftDeletedDocuments verifies that purging a mix of soft-deleted
+// and active documents removes DeletedKey entries for soft-deleted docs and cleans up indexes
+// and mappings without error.
+func TestPurgeByDocIDsRemovesSoftDeletedDocuments(t *testing.T) {
+	ctx := context.Background()
+	db, err := newBadgerDB(ctx)
+	require.NoError(t, err)
+	defer db.Close()
+
+	const schema = `
+		type Item {
+			name: String @index
+			score: Int
+		}
+	`
+	_, err = db.AddCollection(ctx, schema)
+	require.NoError(t, err)
+	col, err := db.GetCollectionByName(ctx, "Item")
+	require.NoError(t, err)
+
+	doc1, err := client.NewDocFromJSON(ctx, []byte(`{"name":"gone","score":1}`), col.Version())
+	require.NoError(t, err)
+	doc2, err := client.NewDocFromJSON(ctx, []byte(`{"name":"live","score":2}`), col.Version())
+	require.NoError(t, err)
+	require.NoError(t, col.AddDocument(ctx, doc1))
+	require.NoError(t, col.AddDocument(ctx, doc2))
+
+	deleted, err := col.DeleteDocument(ctx, doc1.ID())
+	require.NoError(t, err)
+	require.True(t, deleted)
+
+	require.NoError(t, col.PurgeByDocIDs(ctx, []client.DocID{doc2.ID(), doc1.ID()}, true))
+
+	readTxn, err := db.NewTxn(true)
+	require.NoError(t, err)
+	defer readTxn.Discard()
+	readCtx := InitContext(ctx, readTxn)
+	shortID, err := id.GetCollectionShortID(readCtx, col.CollectionID())
+	require.NoError(t, err)
+	ds := datastore.CtxMustGetTxn(readCtx).Datastore()
+	for _, itype := range []keys.InstanceType{keys.ValueKey, keys.PriorityKey, keys.DeletedKey} {
+		prefix := keys.DataStoreKey{CollectionShortID: shortID, InstanceType: itype}
+		iter, err := ds.Iterator(readCtx, datastore.IterOptions{Prefix: prefix, KeysOnly: true})
+		require.NoError(t, err)
+		hasNext, err := iter.Next()
+		require.NoError(t, err)
+		require.NoError(t, iter.Close())
+		require.False(t, hasNext, "unexpected leftover key under instance type %q", itype)
+	}
+	require.Equal(t, int64(2), db.stats.deleted.Load())
+}
+
+// TestPurgeByDocIDsRemovesCompositeUniqueAndArrayIndexEntries verifies that direct
+// single-pass index key extraction removes simple, composite, descending, unique, nil, and
+// array index entries accurately while preserving unpurged documents.
+func TestPurgeByDocIDsRemovesCompositeUniqueAndArrayIndexEntries(t *testing.T) {
+	ctx := context.Background()
+	db, err := newBadgerDB(ctx)
+	require.NoError(t, err)
+	defer db.Close()
+
+	const schema = `
+		type Record {
+			code: String @index(unique: true)
+			group: String
+			rank: Int
+			tags: [String!] @index
+		}
+	`
+	_, err = db.AddCollection(ctx, schema)
+	require.NoError(t, err)
+	col, err := db.GetCollectionByName(ctx, "Record")
+	require.NoError(t, err)
+	_, err = col.NewIndex(ctx, client.NewIndexRequest{
+		Name: "group_rank_desc",
+		Fields: []client.IndexedFieldDescription{
+			{Name: "group"},
+			{Name: "rank", Descending: true},
+		},
+	})
+	require.NoError(t, err)
+	// Refresh col so it carries the newly added index.
+	col, err = db.GetCollectionByName(ctx, "Record")
+	require.NoError(t, err)
+
+	d1, err := client.NewDocFromJSON(ctx, []byte(`{"code":"A","group":"g1","rank":10,"tags":["x","y"]}`), col.Version())
+	require.NoError(t, err)
+	d2, err := client.NewDocFromJSON(ctx, []byte(`{"code":null,"group":"g1","rank":20,"tags":["y","z"]}`), col.Version())
+	require.NoError(t, err)
+	d3, err := client.NewDocFromJSON(ctx, []byte(`{"code":"C","group":"g2","rank":30,"tags":["z"]}`), col.Version())
+	require.NoError(t, err)
+	require.NoError(t, col.AddDocument(ctx, d1))
+	require.NoError(t, col.AddDocument(ctx, d2))
+	require.NoError(t, col.AddDocument(ctx, d3))
+
+	// Purge d2 and d1 out of order with a duplicate entry; keep d3.
+	require.NoError(t, col.PurgeByDocIDs(ctx, []client.DocID{d2.ID(), d1.ID(), d2.ID()}, true))
+
+	// Every index should now contain only d3's single entry (1 entry per index = 3 total).
+	readTxn, err := db.NewTxn(true)
+	require.NoError(t, err)
+	defer readTxn.Discard()
+	readCtx := InitContext(ctx, readTxn)
+	shortID, err := id.GetCollectionShortID(readCtx, col.CollectionID())
+	require.NoError(t, err)
+	remainingIdxKeys := 0
+	for _, idxDesc := range col.Version().Indexes {
+		idxIter, err := datastore.CtxMustGetTxn(readCtx).Datastore().Iterator(readCtx, datastore.IterOptions{
+			Prefix:   &keys.IndexDataStoreKey{CollectionShortID: shortID, IndexID: idxDesc.ID},
+			KeysOnly: true,
+		})
+		require.NoError(t, err)
+		for {
+			hasNext, err := idxIter.Next()
+			require.NoError(t, err)
+			if !hasNext {
+				break
+			}
+			remainingIdxKeys++
+		}
+		require.NoError(t, idxIter.Close())
+	}
+	require.Equal(t, 3, remainingIdxKeys, "only d3's 3 index entries should remain")
+
+	// Re-inserting code="A" must succeed if the unique index entry was cleanly removed.
+	d1Again, err := client.NewDocFromJSON(
+		ctx, []byte(`{"code":"A","group":"g1","rank":10,"tags":["x"]}`), col.Version(),
+	)
+	require.NoError(t, err)
+	require.NoError(t, col.AddDocument(ctx, d1Again))
+
+	// Verify d3 is still present and queryable.
+	got, err := col.GetDocument(ctx, d3.ID())
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	require.Equal(t, int64(2), db.stats.deleted.Load())
+}
+
+// TestPurgeByDocIDsIndexFallbackOnVersionMismatch verifies that if a document's stored
+// schema version differs from the collection's current version, index deletion falls back to
+// planIndexedDocWithID and removes the document's index entries cleanly.
+func TestPurgeByDocIDsIndexFallbackOnVersionMismatch(t *testing.T) {
+	ctx := context.Background()
+	db, err := newBadgerDB(ctx)
+	require.NoError(t, err)
+	defer db.Close()
+
+	const schema = `
+		type Metric {
+			key: String @index(unique: true)
+		}
+	`
+	_, err = db.AddCollection(ctx, schema)
+	require.NoError(t, err)
+	col, err := db.GetCollectionByName(ctx, "Metric")
+	require.NoError(t, err)
+
+	doc, err := client.NewDocFromJSON(ctx, []byte(`{"key":"k1"}`), col.Version())
+	require.NoError(t, err)
+	require.NoError(t, col.AddDocument(ctx, doc))
+
+	// Overwrite the stored doc-version field so the fast ValueKey scan detects a mismatch.
+	txn, err := db.NewTxn(false)
+	require.NoError(t, err)
+	txnCtx := InitContext(ctx, txn)
+	shortID, err := id.GetCollectionShortID(txnCtx, col.CollectionID())
+	require.NoError(t, err)
+	docShortID, found, err := id.GetDocShortID(txnCtx, shortID, doc.ID().String())
+	require.NoError(t, err)
+	require.True(t, found)
+	verKey := keys.DataStoreKey{
+		CollectionShortID: shortID,
+		InstanceType:      keys.ValueKey,
+		DocShortID:        docShortID,
+		FieldID:           keys.DATASTORE_DOC_VERSION_FIELD_ID,
+	}
+	require.NoError(t, datastore.CtxMustGetTxn(txnCtx).Datastore().Set(txnCtx, verKey, []byte("stale-version")))
+	require.NoError(t, txn.Commit())
+
+	require.NoError(t, col.PurgeByDocIDs(ctx, []client.DocID{doc.ID()}, true))
+
+	// Re-inserting key="k1" proves the unique index entry was removed by the fallback path.
+	doc2, err := client.NewDocFromJSON(ctx, []byte(`{"key":"k1"}`), col.Version())
+	require.NoError(t, err)
+	require.NoError(t, col.AddDocument(ctx, doc2))
+}
+
+// TestPurgeByDocIDsRemovesAllIndexedFieldKinds is a regression test covering every indexed
+// field kind across both the fast ValueKey decode path and the JSON fallback path, ensuring
+// PurgeByDocIDs leaves zero stranded index entries (including for top-level scalar JSON values).
+func TestPurgeByDocIDsRemovesAllIndexedFieldKinds(t *testing.T) {
+	countIndexEntries := func(t *testing.T, ctx context.Context, db *DB, col client.Collection) int {
+		t.Helper()
+		readTxn, err := db.NewTxn(true)
+		require.NoError(t, err)
+		defer readTxn.Discard()
+		readCtx := InitContext(ctx, readTxn)
+		shortID, err := id.GetCollectionShortID(readCtx, col.CollectionID())
+		require.NoError(t, err)
+		n := 0
+		for _, idxDesc := range col.Version().Indexes {
+			it, err := datastore.CtxMustGetTxn(readCtx).Datastore().Iterator(readCtx, datastore.IterOptions{
+				Prefix:   &keys.IndexDataStoreKey{CollectionShortID: shortID, IndexID: idxDesc.ID},
+				KeysOnly: true,
+			})
+			require.NoError(t, err)
+			for {
+				ok, err := it.Next()
+				require.NoError(t, err)
+				if !ok {
+					break
+				}
+				n++
+			}
+			require.NoError(t, it.Close())
+		}
+		return n
+	}
+
+	t.Run("fast_path_non_json_kinds", func(t *testing.T) {
+		ctx := context.Background()
+		db, err := newBadgerDB(ctx)
+		require.NoError(t, err)
+		defer db.Close()
+
+		const schema = `
+			type Rec {
+				i: Int @index
+				f: Float @index
+				f32: Float32 @index
+				s: String @index
+				b: Boolean @index
+				d: DateTime @index
+				ia: [Int!] @index
+				nia: [Int] @index
+				sa: [String] @index
+				fa: [Float!] @index
+				ui: Int @index(unique: true)
+				ud: DateTime @index(unique: true)
+				uf: Float @index(unique: true)
+			}
+		`
+		_, err = db.AddCollection(ctx, schema)
+		require.NoError(t, err)
+		col, err := db.GetCollectionByName(ctx, "Rec")
+		require.NoError(t, err)
+		_, err = col.NewIndex(ctx, client.NewIndexRequest{
+			Name: "comp",
+			Fields: []client.IndexedFieldDescription{
+				{Name: "d", Descending: true},
+				{Name: "f"},
+				{Name: "ia"},
+			},
+		})
+		require.NoError(t, err)
+		col, err = db.GetCollectionByName(ctx, "Rec")
+		require.NoError(t, err)
+
+		docs := []string{
+			`{"i":1,"f":1.5,"f32":2.25,"s":"a","b":true,"d":"2024-01-02T03:04:05Z",` +
+				`"ia":[1,2,2],"nia":[1,null,3],"sa":["x",null],"fa":[1.0,2.5],` +
+				`"ui":1,"ud":"2024-01-02T03:04:05.123456789Z","uf":3.0}`,
+			`{"i":-5,"f":2,"f32":0.1,"s":"","b":false,"d":"1969-12-31T23:59:59+02:00",` +
+				`"ia":[],"nia":[],"sa":[],"fa":[],"ui":-7,"ud":"2030-05-05T00:00:00Z","uf":0}`,
+			`{"i":null,"f":null,"f32":null,"s":null,"b":null,"d":null,` +
+				`"ia":null,"nia":null,"sa":null,"fa":null,"ui":null,"ud":null,"uf":null}`,
+			`{"s":"only"}`,
+			`{"i":9007199254740993,"f":1e300,"f32":3.4e38,"s":"żółć/\u0000x",` +
+				`"ui":9223372036854775807,"uf":-2.5}`,
+			`{"f":3,"ui":0,"uf":1e-9}`,
+		}
+		var ids []client.DocID
+		for _, d := range docs {
+			doc, err := client.NewDocFromJSON(ctx, []byte(d), col.Version())
+			require.NoError(t, err, d)
+			require.NoError(t, col.AddDocument(ctx, doc), d)
+			ids = append(ids, doc.ID())
+		}
+		// Update one doc so it reaches height 2.
+		doc, err := col.GetDocument(ctx, ids[0])
+		require.NoError(t, err)
+		require.NoError(t, doc.Set(ctx, "i", int64(77)))
+		require.NoError(t, doc.Set(ctx, "f", nil))
+		require.NoError(t, doc.Set(ctx, "ia", []int64{5}))
+		require.NoError(t, col.UpdateDocument(ctx, doc))
+
+		// Confirm this collection actually takes the fast decodeIndexedFieldValue path.
+		rawCol, ok := col.(*collection)
+		require.True(t, ok)
+		readTxn, err := db.NewTxn(true)
+		require.NoError(t, err)
+		readCtx := InitContext(ctx, readTxn)
+		shortID, err := id.GetCollectionShortID(readCtx, col.CollectionID())
+		require.NoError(t, err)
+		p := chunkPurger{c: rawCol, shortID: shortID, writeCtx: readCtx}
+		_, forceSlow, err := p.buildIndexedFieldMap()
+		readTxn.Discard()
+		require.NoError(t, err)
+		require.False(t, forceSlow, "non-JSON indexed fields should use the fast ValueKey decode path")
+
+		before := countIndexEntries(t, ctx, db, col)
+		require.Greater(t, before, 20)
+		require.NoError(t, col.PurgeByDocIDs(ctx, ids, true))
+		require.Equal(t, 0, countIndexEntries(t, ctx, db, col), "stranded index entries")
+	})
+
+	t.Run("json_index_fallback", func(t *testing.T) {
+		ctx := context.Background()
+		db, err := newBadgerDB(ctx)
+		require.NoError(t, err)
+		defer db.Close()
+
+		const schema = `
+			type RecJSON {
+				j: JSON @index
+				f: Float @index
+				ui: Int @index(unique: true)
+				uf: Float @index(unique: true)
+			}
+		`
+		_, err = db.AddCollection(ctx, schema)
+		require.NoError(t, err)
+		col, err := db.GetCollectionByName(ctx, "RecJSON")
+		require.NoError(t, err)
+
+		docs := []string{
+			`{"j":{"a":{"b":[1,"x",null,true]},"c":1.5},"f":1.5,"ui":1,"uf":3.0}`,
+			`{"j":[1,2,{"z":null}],"f":2,"ui":-7,"uf":0}`,
+			`{"j":null,"f":null,"ui":null,"uf":null}`,
+			`{"f":4.5}`,
+			`{"j":"str","ui":9223372036854775807,"uf":-2.5}`,
+			`{"j":42,"f":3,"ui":0,"uf":1e-9}`,
+			`{"j":true,"f":5}`,
+		}
+		var ids []client.DocID
+		for _, d := range docs {
+			doc, err := client.NewDocFromJSON(ctx, []byte(d), col.Version())
+			require.NoError(t, err, d)
+			require.NoError(t, col.AddDocument(ctx, doc), d)
+			ids = append(ids, doc.ID())
+		}
+		// Update a JSON scalar doc so height > 1 is also exercised.
+		doc, err := col.GetDocument(ctx, ids[4])
+		require.NoError(t, err)
+		require.NoError(t, doc.Set(ctx, "j", "updated-str"))
+		require.NoError(t, col.UpdateDocument(ctx, doc))
+
+		before := countIndexEntries(t, ctx, db, col)
+		require.Greater(t, before, 10)
+		require.NoError(t, col.PurgeByDocIDs(ctx, ids, true))
+		require.Equal(t, 0, countIndexEntries(t, ctx, db, col), "stranded JSON index entries")
+	})
+}
