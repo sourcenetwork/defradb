@@ -11,8 +11,10 @@
 package blockowner
 
 import (
+	"cmp"
 	"context"
 	"fmt"
+	"slices"
 	"testing"
 
 	blocks "github.com/ipfs/go-block-format"
@@ -212,4 +214,52 @@ type countingIterator struct {
 func (it *countingIterator) Next() (bool, error) {
 	*it.nextCalls++
 	return it.Iterator.Next()
+}
+
+type iterOpenCounter struct {
+	corekv.Reader
+	opens int
+}
+
+func (r *iterOpenCounter) Iterator(ctx context.Context, opts corekv.IterOptions) (corekv.Iterator, error) {
+	r.opens++
+	return r.Reader.Iterator(ctx, opts)
+}
+
+func TestFindOwnersExceptSorted(t *testing.T) {
+	ctx := context.Background()
+	store := memory.NewDatastore(ctx)
+
+	cOwned := blocks.NewBlock([]byte("shared-block")).Cid()
+	cAllExcluded := blocks.NewBlock([]byte("sole-owner-block")).Cid()
+	cMissing := blocks.NewBlock([]byte("untracked-block")).Cid()
+
+	setOwner(t, ctx, store, cOwned, "bae-doc-1")
+	setOwner(t, ctx, store, cOwned, "bae-doc-2")
+	setOwner(t, ctx, store, cAllExcluded, "bae-doc-1")
+
+	sorted := []SortedBlock{
+		{CID: cOwned, CIDStr: cOwned.String()},
+		{CID: cAllExcluded, CIDStr: cAllExcluded.String()},
+		{CID: cMissing, CIDStr: cMissing.String()},
+	}
+	slices.SortFunc(sorted, func(a, b SortedBlock) int {
+		return cmp.Compare(a.CIDStr, b.CIDStr)
+	})
+
+	excluded := map[string]struct{}{
+		ownerKey(cOwned, "bae-doc-1"):       {},
+		ownerKey(cAllExcluded, "bae-doc-1"): {},
+	}
+
+	counter := &iterOpenCounter{Reader: store}
+	witnesses, err := FindOwnersExceptSorted(ctx, counter, sorted, excluded)
+	require.NoError(t, err)
+	require.Equal(t, 1, counter.opens, "must reuse a single iterator for the whole sorted batch")
+	require.Len(t, witnesses, 1)
+	require.Equal(t, []byte(ownerKey(cOwned, "bae-doc-2")), witnesses[cOwned])
+	_, exists := witnesses[cAllExcluded]
+	require.False(t, exists)
+	_, exists = witnesses[cMissing]
+	require.False(t, exists)
 }
