@@ -96,15 +96,25 @@ func (c *collection) purgeChunk(
 	// ownership against a read-only snapshot that cannot see those uncommitted deletions, and a
 	// block may be owned by several documents in the chunk, so the set is chunk-wide.
 	var prunedOwners map[string]struct{}
+	var hasEncBlocks bool
 	if pruneHistory {
 		prunedOwners = make(map[string]struct{})
+		readTxn, err := c.db.NewTxn(true)
+		if err != nil {
+			return err
+		}
+		hasEncBlocks, err = datastore.HasEncryptionBlocks(InitContext(ctx, readTxn), c.db.rootstore)
+		readTxn.Discard()
+		if err != nil {
+			return err
+		}
 	}
 
 	var deleted int64
 	txn.OnSuccess(func() { c.db.stats.deleted.Add(deleted) })
 
 	for _, docID := range docIDs {
-		found, err := c.purgeOneDoc(ctx, shortID, docID, pruneHistory, prunedOwners)
+		found, err := c.purgeOneDoc(ctx, shortID, docID, pruneHistory, hasEncBlocks, prunedOwners)
 		if err != nil {
 			return err
 		}
@@ -122,6 +132,7 @@ func (c *collection) purgeOneDoc(
 	shortID uint32,
 	docID client.DocID,
 	pruneHistory bool,
+	hasEncBlocks bool,
 	prunedOwners map[string]struct{},
 ) (bool, error) {
 	docShortID, found, err := id.GetDocShortID(ctx, shortID, docID.String())
@@ -165,7 +176,7 @@ func (c *collection) purgeOneDoc(
 
 	systemstore := stores.Systemstore()
 	if pruneHistory {
-		if err := c.hardDeleteDocumentBlocks(ctx, systemstore, docShortID, prunedOwners); err != nil {
+		if err := c.hardDeleteDocumentBlocks(ctx, systemstore, docShortID, hasEncBlocks, prunedOwners); err != nil {
 			return false, err
 		}
 	} else {
