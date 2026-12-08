@@ -360,6 +360,7 @@ func (db *DB) mergeInTxn(ctx context.Context, col *collection, dagMerge event.Me
 		return false, err
 	}
 
+	pinOwnedBlockInCtx(ctx, dagMerge.Cid)
 	if err = mp.loadComposites(ctx, dagMerge.Cid, mt); err != nil {
 		return false, NewErrLoadComposites(err, dagMerge.Cid.String(), dagMerge.DocID)
 	}
@@ -717,6 +718,7 @@ func (mp *mergeProcessor) processBlock(
 	}
 
 	for _, link := range dagBlock.Links {
+		pinOwnedBlockInCtx(ctx, link.Cid)
 		nd, err := mp.blockLS.Load(linking.LinkContext{Ctx: ctx}, link.Link, coreblock.BlockSchemaPrototype)
 		if err != nil {
 			return NewErrLoadChildBlock(err, link.Link.String())
@@ -740,11 +742,7 @@ func (mp *mergeProcessor) setBlockDocIDMapping(
 	docID string,
 	blockCID cid.Cid,
 ) error {
-	if docID == "" || !blockCID.Defined() {
-		return nil
-	}
-
-	return id.SetBlockDocIDMapping(ctx, blockCID, docID)
+	return setBlockDocIDMappingWithPin(ctx, blockCID, docID)
 }
 
 func (mp *mergeProcessor) setLinkedBlockDocIDMappings(
@@ -757,7 +755,7 @@ func (mp *mergeProcessor) setLinkedBlockDocIDMappings(
 	}
 
 	for _, link := range links {
-		if err := id.SetBlockDocIDMapping(ctx, link.Cid, docID); err != nil {
+		if err := setBlockDocIDMappingWithPin(ctx, link.Cid, docID); err != nil {
 			return err
 		}
 	}

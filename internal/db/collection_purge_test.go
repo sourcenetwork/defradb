@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+	"time"
 
 	badgerds "github.com/dgraph-io/badger/v4"
 	"github.com/ipfs/go-cid"
@@ -1097,4 +1098,308 @@ func TestPurgeByDocIDsPruneHistoryWitnessCacheAndInvalidation(t *testing.T) {
 	}
 	require.NoError(t, concrete.purgeChunkWithWitnesses(ctx, []client.DocID{docs[lastIdx].ID()}, true, witnesses))
 	requireBlockPresent(t, ctx, bs, shared, false)
+}
+
+// TestPurgeByDocIDsDoesNotHoldExclusiveCollectionLock verifies that purging a non-branchable
+// collection uses CollectionRLock rather than CollectionLock, so concurrent transactions on
+// the same collection (such as readers and disjoint-doc writers/merges) are not blocked.
+func TestPurgeByDocIDsDoesNotHoldExclusiveCollectionLock(t *testing.T) {
+	ctx := context.Background()
+	db, err := newBadgerDB(ctx)
+	require.NoError(t, err)
+	defer db.Close()
+
+	_, err = db.AddCollection(ctx, userDocIDTestSchema)
+	require.NoError(t, err)
+	col, err := db.GetCollectionByName(ctx, "User")
+	require.NoError(t, err)
+
+	docA, err := client.NewDocFromJSON(ctx, []byte(`{"name":"Alice","age":30}`), col.Version())
+	require.NoError(t, err)
+	docB, err := client.NewDocFromJSON(ctx, []byte(`{"name":"Bob","age":40}`), col.Version())
+	require.NoError(t, err)
+	require.NoError(t, col.AddDocument(ctx, docA))
+	require.NoError(t, col.AddDocument(ctx, docB))
+
+	// Hold CollectionRLock on User inside an open read transaction. An exclusive
+	// CollectionLock in PurgeByDocIDs would block forever waiting for this txn to close.
+	readTxn, err := db.NewTxn(true)
+	require.NoError(t, err)
+	defer readTxn.Discard()
+	gotB, err := col.GetDocument(InitContext(ctx, readTxn), docB.ID())
+	require.NoError(t, err)
+	require.NotNil(t, gotB)
+
+	done := make(chan error, 1)
+	go func() {
+		done <- col.PurgeByDocIDs(ctx, []client.DocID{docA.ID()}, true)
+	}()
+
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("PurgeByDocIDs blocked while another transaction held CollectionRLock")
+	}
+
+	gotA, err := col.GetDocument(ctx, docA.ID())
+	require.ErrorIs(t, err, client.ErrDocumentNotFoundOrNotAuthorized)
+	require.Nil(t, gotA)
+}
+
+// TestPurgeByDocIDsConcurrentMergeAndSharedBlocks stresses concurrent history pruning
+// alongside concurrent MergeBatchWithTxn, AddDocument, and GetDocument calls that share
+// content-addressed field blocks with the documents being purged. Under -race it verifies
+// zero deadlocks, zero data races, zero dangling/lost blocks for surviving documents, and
+// complete removal of purged composites.
+func TestPurgeByDocIDsConcurrentMergeAndSharedBlocks(t *testing.T) {
+	ctx := context.Background()
+	sourceDB, err := newBadgerDB(ctx)
+	require.NoError(t, err)
+	defer sourceDB.Close()
+	targetDB, err := newBadgerDB(ctx)
+	require.NoError(t, err)
+	defer targetDB.Close()
+
+	_, err = sourceDB.AddCollection(ctx, userDocIDTestSchema)
+	require.NoError(t, err)
+	_, err = targetDB.AddCollection(ctx, userDocIDTestSchema)
+	require.NoError(t, err)
+
+	sourceCol, err := sourceDB.GetCollectionByName(ctx, "User")
+	require.NoError(t, err)
+	targetCol, err := targetDB.GetCollectionByName(ctx, "User")
+	require.NoError(t, err)
+
+	const (
+		oldCount   = 60
+		mergeCount = 60
+		localCount = 30
+	)
+
+	oldDocIDs := make([]client.DocID, 0, oldCount)
+	oldComposites := make([]cid.Cid, 0, oldCount)
+	for i := range oldCount {
+		doc, err := client.NewDocFromJSON(
+			ctx,
+			fmt.Appendf(nil, `{"name":"shared-%d","age":%d}`, i%5, i),
+			targetCol.Version(),
+		)
+		require.NoError(t, err)
+		require.NoError(t, targetCol.AddDocument(ctx, doc))
+		oldDocIDs = append(oldDocIDs, doc.ID())
+		oldComposites = append(oldComposites, doc.Head())
+	}
+
+	// Pre-build source documents and copy their blocks into targetDB before concurrent merge+purge.
+	// Every source doc shares the exact same "name":"shared-k" field block with old docs while
+	// having a distinct age (and thus a distinct DocID).
+	mergeEvents := make([]event.Merge, 0, mergeCount)
+	mergedHeads := make([]cid.Cid, 0, mergeCount)
+	mergedDocIDs := make([]client.DocID, 0, mergeCount)
+	for i := range mergeCount {
+		doc, err := client.NewDocFromJSON(
+			ctx,
+			fmt.Appendf(nil, `{"name":"shared-%d","age":%d}`, i%5, 1000+i),
+			sourceCol.Version(),
+		)
+		require.NoError(t, err)
+		require.NoError(t, sourceCol.AddDocument(ctx, doc))
+		copyDAGBlocks(t, ctx, sourceDB, targetDB, doc.Head())
+		mergeEvents = append(mergeEvents, event.Merge{
+			DocID:        doc.ID().String(),
+			Cid:          doc.Head(),
+			CollectionID: targetCol.CollectionID(),
+		})
+		mergedHeads = append(mergedHeads, doc.Head())
+		mergedDocIDs = append(mergedDocIDs, doc.ID())
+	}
+
+	var (
+		wg          sync.WaitGroup
+		errMu       sync.Mutex
+		errs        []error
+		localDocs   = make([]*client.Document, 0, localCount)
+		localDocsMu sync.Mutex
+	)
+	recordErr := func(err error) {
+		if err != nil {
+			errMu.Lock()
+			errs = append(errs, err)
+			errMu.Unlock()
+		}
+	}
+
+	// Worker 1: purge old docs in small slices to maximize interleaving with merges and adds.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < len(oldDocIDs); i += 5 {
+			end := min(i+5, len(oldDocIDs))
+			recordErr(targetCol.PurgeByDocIDs(ctx, oldDocIDs[i:end], true))
+		}
+	}()
+
+	// Worker 2: concurrently merge new docs sharing field blocks with purged docs.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < len(mergeEvents); i += 6 {
+			end := min(i+6, len(mergeEvents))
+			outcomes, err := targetDB.MergeBatchWithTxn(ctx, mergeEvents[i:end])
+			recordErr(err)
+			for _, o := range outcomes {
+				if o != event.MergeCommitted {
+					recordErr(fmt.Errorf("unexpected merge outcome: %v", o))
+				}
+			}
+		}
+	}()
+
+	// Worker 3: concurrently add local docs sharing field blocks with purged docs.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := range localCount {
+			for range targetDB.txnAttempts() {
+				doc, err := client.NewDocFromJSON(
+					ctx,
+					fmt.Appendf(nil, `{"name":"shared-%d","age":%d}`, i%5, 2000+i),
+					targetCol.Version(),
+				)
+				if err != nil {
+					recordErr(err)
+					break
+				}
+				err = targetCol.AddDocument(ctx, doc)
+				if errors.Is(err, corekv.ErrTxnConflict) {
+					continue
+				}
+				if err != nil {
+					recordErr(err)
+				} else {
+					localDocsMu.Lock()
+					localDocs = append(localDocs, doc)
+					localDocsMu.Unlock()
+				}
+				break
+			}
+		}
+	}()
+
+	// Worker 4: concurrent reads against the collection.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := range 40 {
+			_, err := targetCol.GetDocument(ctx, oldDocIDs[i%len(oldDocIDs)])
+			if err != nil && !errors.Is(err, client.ErrDocumentNotFoundOrNotAuthorized) {
+				recordErr(err)
+			}
+		}
+	}()
+
+	wg.Wait()
+	require.Empty(t, errs)
+
+	bs := datastore.BlockstoreFrom(targetDB.rootstore, targetDB.blockStoreChunkSize)
+
+	// Every purged old doc and its unique composite block must be gone.
+	for i, docID := range oldDocIDs {
+		got, err := targetCol.GetDocument(ctx, docID)
+		require.ErrorIs(t, err, client.ErrDocumentNotFoundOrNotAuthorized, "purged doc %s must not exist", docID)
+		require.Nil(t, got, "purged doc %s must not exist", docID)
+		requireBlockPresent(t, ctx, bs, oldComposites[i], false)
+	}
+
+	// Every merged doc and every block reachable from its composite head must exist.
+	for i, docID := range mergedDocIDs {
+		got, err := targetCol.GetDocument(ctx, docID)
+		require.NoError(t, err)
+		require.NotNil(t, got, "merged doc %s must exist", docID)
+		comp := loadTestBlock(t, ctx, targetDB, mergedHeads[i])
+		for _, link := range comp.Links {
+			requireBlockPresent(t, ctx, bs, link.Cid, true)
+		}
+	}
+
+	// Every locally added doc and every block reachable from its composite head must exist.
+	require.Len(t, localDocs, localCount)
+	for _, doc := range localDocs {
+		got, err := targetCol.GetDocument(ctx, doc.ID())
+		require.NoError(t, err)
+		require.NotNil(t, got, "local doc %s must exist", doc.ID())
+		comp := loadTestBlock(t, ctx, targetDB, doc.Head())
+		for _, link := range comp.Links {
+			requireBlockPresent(t, ctx, bs, link.Cid, true)
+		}
+	}
+}
+
+// TestPurgeByDocIDsConcurrentUpdateRetriesCleanly verifies that if a concurrent local
+// UpdateDocument modifies a document being purged, Badger SSI causes PurgeByDocIDs to
+// retry on a fresh snapshot and remove all versions cleanly without leaving orphaned heads.
+func TestPurgeByDocIDsConcurrentUpdateRetriesCleanly(t *testing.T) {
+	ctx := context.Background()
+	db, err := newBadgerDB(ctx)
+	require.NoError(t, err)
+	defer db.Close()
+
+	_, err = db.AddCollection(ctx, userDocIDTestSchema)
+	require.NoError(t, err)
+	col, err := db.GetCollectionByName(ctx, "User")
+	require.NoError(t, err)
+
+	const count = 20
+	docs := make([]*client.Document, count)
+	docIDs := make([]client.DocID, count)
+	for i := range count {
+		doc, err := client.NewDocFromJSON(
+			ctx, fmt.Appendf(nil, `{"name":"u-%d","age":%d}`, i, i), col.Version(),
+		)
+		require.NoError(t, err)
+		require.NoError(t, col.AddDocument(ctx, doc))
+		docs[i] = doc
+		docIDs[i] = doc.ID()
+	}
+
+	var wg sync.WaitGroup
+	var purgeErr error
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i, doc := range docs {
+			_ = doc.Set(ctx, "age", int64(1000+i))
+			_ = col.UpdateDocument(ctx, doc)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		purgeErr = col.PurgeByDocIDs(ctx, docIDs, true)
+	}()
+	wg.Wait()
+	require.NoError(t, purgeErr)
+
+	// Re-purge any doc whose update landed strictly after the first purge completed.
+	require.NoError(t, col.PurgeByDocIDs(ctx, docIDs, true))
+
+	for _, docID := range docIDs {
+		got, err := col.GetDocument(ctx, docID)
+		require.ErrorIs(t, err, client.ErrDocumentNotFoundOrNotAuthorized)
+		require.Nil(t, got)
+	}
+	readTxn, err := db.NewTxn(true)
+	require.NoError(t, err)
+	defer readTxn.Discard()
+	readCtx := InitContext(ctx, readTxn)
+	hs := datastore.CtxMustGetTxn(readCtx).Headstore()
+	iter, err := hs.Iterator(readCtx, corekv.IterOptions{
+		Prefix:   keys.HeadstoreDocKey{}.Bytes(),
+		KeysOnly: true,
+	})
+	require.NoError(t, err)
+	hasNext, err := iter.Next()
+	require.NoError(t, err)
+	require.NoError(t, iter.Close())
+	require.False(t, hasNext, "no headstore entries should remain after purging all docs")
 }

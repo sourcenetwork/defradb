@@ -644,16 +644,16 @@ func (c *collection) save(
 		client.ApplySavedDocumentID(doc, docID)
 		updateDocID = docID.String()
 	}
-	if err := id.SetBlockDocIDMapping(ctx, link.Cid, updateDocID); err != nil {
+	if err := setBlockDocIDMappingWithPin(ctx, link.Cid, updateDocID); err != nil {
 		return err
 	}
 	for _, link := range links {
-		if err := id.SetBlockDocIDMapping(ctx, link.Cid, updateDocID); err != nil {
+		if err := setBlockDocIDMappingWithPin(ctx, link.Cid, updateDocID); err != nil {
 			return err
 		}
 	}
 	for _, encCID := range encryptionCIDs {
-		if err := id.SetBlockDocIDMapping(ctx, encCID, updateDocID); err != nil {
+		if err := setBlockDocIDMappingWithPin(ctx, encCID, updateDocID); err != nil {
 			return err
 		}
 	}

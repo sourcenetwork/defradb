@@ -111,9 +111,10 @@ type DB struct {
 	// The cryptographic key used to generate search tags for searchable encryption.
 	searchableEncryptionKey []byte
 
-	docMergeQueue *mergeQueue
-	colMergeQueue *mergeQueue
-	docShortIDMu  sync.Mutex
+	docMergeQueue   *mergeQueue
+	colMergeQueue   *mergeQueue
+	docShortIDMu    sync.Mutex
+	blockOwnerLocks *blockOwnerLocks
 
 	p2p *p2p.P2P
 	// Retry intervals when a replicator failure occurs.
@@ -178,6 +179,7 @@ func newDB(
 		ctxCancel:               cancel,
 		docMergeQueue:           newMergeQueue(),
 		colMergeQueue:           newMergeQueue(),
+		blockOwnerLocks:         newBlockOwnerLocks(),
 		retryIntervals:          cfg.RetryIntervals,
 		p2pBlockSyncTimeout:     cfg.P2PBlockSyncTimeout,
 		lockSet:                 lockSet,

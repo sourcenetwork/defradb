@@ -53,10 +53,11 @@ func ensureContextTxn(ctx context.Context, db *DB, readOnly bool) (context.Conte
 	// we create a copy of the txn and mark it as an explicit txn.
 	if !txn.explicit && existsOnCtx {
 		txn = &Txn{
-			BasicTxn: txn.BasicTxn,
-			db:       txn.db,
-			explicit: true,
-			isClosed: txn.isClosed,
+			BasicTxn:  txn.BasicTxn,
+			db:        txn.db,
+			explicit:  true,
+			isClosed:  txn.isClosed,
+			ownerPins: txn.ownerPins,
 			// We do not need to copy the mutex (or a pointer to it), as if we are doing this,
 			// we can be sure that this txn clone is a child of the parent context, and so
 			// should not be locking anyway.
@@ -81,10 +82,11 @@ func ensureContextTxnShim(ctx context.Context, db *DB) (context.Context, datasto
 		// we create a copy of the txn and mark it as an explicit txn.
 		if !txn.explicit && existsOnCtx {
 			txn = &Txn{
-				BasicTxn: txn.BasicTxn,
-				db:       txn.db,
-				explicit: true,
-				isClosed: txn.isClosed,
+				BasicTxn:  txn.BasicTxn,
+				db:        txn.db,
+				explicit:  true,
+				isClosed:  txn.isClosed,
+				ownerPins: txn.ownerPins,
 				// We do not need to copy the mutex (or a pointer to it), as if we are doing this,
 				// we can be sure that this txn clone is a child of the parent context, and so
 				// should not be locking anyway.
@@ -148,6 +150,10 @@ type Txn struct {
 	// Child Defra public function calls from within top level public Defra functions must *not* attempt to
 	// lock this, as that will deadlock.  This is protected against using the context (see `lockForTxn`).
 	inProgressLock sync.Mutex
+
+	// ownerPins tracks block CIDs whose owner edges this transaction is writing so concurrent
+	// history prunes cannot delete them before Commit lands. Shared across explicit child clones.
+	ownerPins *txnBlockOwnerPins
 }
 
 var _ client.Txn = (*Txn)(nil)
@@ -155,8 +161,9 @@ var _ client.Txn = (*Txn)(nil)
 // wrapDatastoreTxn returns a new Txn from the rootstore.
 func wrapDatastoreTxn(txn *datastore.BasicTxn, db *DB) *Txn {
 	return &Txn{
-		BasicTxn: txn,
-		db:       db,
+		BasicTxn:  txn,
+		db:        db,
+		ownerPins: &txnBlockOwnerPins{},
 	}
 }
 
@@ -175,6 +182,9 @@ func (txn *Txn) Commit() error {
 	defer txn.inProgressLock.Unlock()
 
 	err := txn.BasicTxn.Commit()
+	if txn.db != nil {
+		txn.ownerPins.release(txn.db.blockOwnerLocks, err == nil)
+	}
 	if err != nil {
 		return err
 	}
@@ -198,6 +208,9 @@ func (txn *Txn) Discard() {
 	defer txn.inProgressLock.Unlock()
 
 	txn.BasicTxn.Discard()
+	if txn.db != nil {
+		txn.ownerPins.release(txn.db.blockOwnerLocks, false)
+	}
 	txn.isClosed = true
 }
 

@@ -55,11 +55,12 @@ type unsafeDatastore interface {
 }
 
 type purgePlan struct {
-	deletedDocs     int64
-	datastoreKeys   [][]byte
-	headstoreKeys   [][]byte
-	systemstoreKeys [][]byte
-	blockCIDs       []cid.Cid
+	deletedDocs           int64
+	datastoreKeys         [][]byte
+	headstoreKeys         [][]byte
+	systemstoreKeys       [][]byte
+	compositeBlockCIDs    []cid.Cid
+	nonCompositeBlockCIDs []blockowner.SortedBlock
 }
 
 // resolvedPurgeDoc is one existing, deduplicated document in a purge chunk.
@@ -205,18 +206,27 @@ func isTxnTooBig(err error) bool {
 	return errors.Is(err, badgerds.ErrTxnTooBig) || strings.Contains(err.Error(), badgerds.ErrTxnTooBig.Error())
 }
 
-// purgeSlice purges docIDs in one transaction, recursively halving on ErrTxnTooBig.
+// purgeSlice purges docIDs in one transaction, retrying on transient transaction conflicts
+// and recursively halving on ErrTxnTooBig or exhausted conflicts.
 func (c *collection) purgeSlice(
 	ctx context.Context,
 	docIDs []client.DocID,
 	pruneHistory bool,
 	witnessOwners map[cid.Cid][]byte,
 ) error {
-	err := c.purgeChunkWithWitnesses(ctx, docIDs, pruneHistory, witnessOwners)
-	if err == nil {
-		return nil
+	var err error
+	for attempt := 0; attempt < c.db.txnAttempts(); attempt++ {
+		err = c.purgeChunkWithWitnesses(ctx, docIDs, pruneHistory, witnessOwners)
+		if err == nil {
+			return nil
+		}
+		if errors.Is(err, corekv.ErrTxnConflict) {
+			c.db.stats.txnConflicts.Add(1)
+			continue
+		}
+		break
 	}
-	if isTxnTooBig(err) && len(docIDs) > 1 {
+	if err != nil && (isTxnTooBig(err) || errors.Is(err, corekv.ErrTxnConflict)) && len(docIDs) > 1 {
 		mid := len(docIDs) / 2
 		if err := c.purgeSlice(ctx, docIDs[:mid], pruneHistory, witnessOwners); err != nil {
 			return err
@@ -224,6 +234,26 @@ func (c *collection) purgeSlice(
 		return c.purgeSlice(ctx, docIDs[mid:], pruneHistory, witnessOwners)
 	}
 	return err
+}
+
+func (c *collection) lockPurgeDocIDs(docIDs []client.DocID) func() {
+	if len(docIDs) == 0 {
+		return func() {}
+	}
+	docKeys := make([]string, len(docIDs))
+	for i, d := range docIDs {
+		docKeys[i] = d.String()
+	}
+	slices.Sort(docKeys)
+	docKeys = slices.Compact(docKeys)
+	for _, k := range docKeys {
+		c.db.docMergeQueue.addNoSem(k)
+	}
+	return func() {
+		for _, k := range docKeys {
+			c.db.docMergeQueue.doneNoSem(k)
+		}
+	}
 }
 
 // purgeChunk purges docIDs within a single transaction using two phases:
@@ -239,6 +269,13 @@ func (c *collection) purgeChunkWithWitnesses(
 	pruneHistory bool,
 	witnessOwners map[cid.Cid][]byte,
 ) error {
+	_, hasCallerTxn := datastore.CtxTryGetTxn(ctx)
+	useCollectionLock := hasCallerTxn || c.def.IsBranchable
+	if !useCollectionLock {
+		unlockDocs := c.lockPurgeDocIDs(docIDs)
+		defer unlockDocs()
+	}
+
 	ctx, txn, err := ensureContextTxn(ctx, c.db, false)
 	if err != nil {
 		return err
@@ -250,7 +287,16 @@ func (c *collection) purgeChunkWithWitnesses(
 		return err
 	}
 
-	c.db.lockSet.CollectionLock(txn, shortID)
+	if useCollectionLock {
+		c.db.lockSet.CollectionLock(txn, shortID)
+	} else {
+		c.db.lockSet.CollectionRLock(txn, shortID)
+	}
+
+	var ownerAddSnap uint64
+	if pruneHistory && !useCollectionLock {
+		ownerAddSnap = c.db.blockOwnerLocks.ownerAddSeq.Load()
+	}
 
 	readTxn, err := c.db.NewTxn(true)
 	if err != nil {
@@ -260,7 +306,7 @@ func (c *collection) purgeChunkWithWitnesses(
 	readCtx := InitContext(ctx, readTxn)
 
 	planCtx := readCtx
-	if txn.explicit {
+	if txn.explicit || !useCollectionLock {
 		planCtx = ctx
 	}
 
@@ -301,7 +347,8 @@ func (c *collection) purgeChunkWithWitnesses(
 	if pruneHistory {
 		p.prunedOwners = make(map[string]struct{})
 		p.nonComposites = make(map[cid.Cid]string, len(docs)*4)
-		p.plan.blockCIDs = make([]cid.Cid, 0, len(docs)*4)
+		p.plan.compositeBlockCIDs = make([]cid.Cid, 0, len(docs))
+		p.plan.nonCompositeBlockCIDs = make([]blockowner.SortedBlock, 0, len(docs)*3)
 		p.hasEncBlocks, err = datastore.HasEncryptionBlocks(readCtx, c.db.rootstore)
 		if err != nil {
 			return err
@@ -338,10 +385,10 @@ func (c *collection) purgeChunkWithWitnesses(
 		return err
 	}
 
-	return p.applyAndCommit(txn)
+	return p.applyAndCommit(txn, useCollectionLock, ownerAddSnap)
 }
 
-func (p *chunkPurger) applyAndCommit(txn *Txn) error {
+func (p *chunkPurger) applyAndCommit(txn *Txn, useCollectionLock bool, ownerAddSnap uint64) error {
 	deleted := p.plan.deletedDocs
 	txn.OnSuccess(func() { p.c.db.stats.deleted.Add(deleted) })
 
@@ -355,7 +402,7 @@ func (p *chunkPurger) applyAndCommit(txn *Txn) error {
 			return err
 		}
 	}
-	for _, blockCID := range p.plan.blockCIDs {
+	for _, blockCID := range p.plan.compositeBlockCIDs {
 		if err := p.blockstore.DeleteBlock(p.writeCtx, blockCID); err != nil {
 			return NewErrTruncateDeleteBlocks(err, blockCID.String())
 		}
@@ -363,6 +410,58 @@ func (p *chunkPurger) applyAndCommit(txn *Txn) error {
 	for _, k := range p.plan.headstoreKeys {
 		if err := p.headstore.Delete(p.writeCtx, k); err != nil {
 			return NewErrTruncateHeadstoreKey(err, string(k))
+		}
+	}
+
+	if p.pruneHistory && len(p.plan.nonCompositeBlockCIDs) > 0 {
+		if !useCollectionLock {
+			return p.commitNonCompositeBlockDeletes(txn, ownerAddSnap)
+		}
+		for _, b := range p.plan.nonCompositeBlockCIDs {
+			if err := p.blockstore.DeleteBlock(p.writeCtx, b.CID); err != nil {
+				return NewErrTruncateDeleteBlocks(err, b.CIDStr)
+			}
+		}
+	}
+
+	return txn.Commit()
+}
+
+func (p *chunkPurger) commitNonCompositeBlockDeletes(txn *Txn, ownerAddSnap uint64) error {
+	locks := p.c.db.blockOwnerLocks
+	locks.mu.Lock()
+	defer locks.mu.Unlock()
+
+	candidates := make([]blockowner.SortedBlock, 0, len(p.plan.nonCompositeBlockCIDs))
+	for _, b := range p.plan.nonCompositeBlockCIDs {
+		if locks.inFlight[b.CID] == 0 {
+			candidates = append(candidates, b)
+		}
+	}
+
+	var liveWitnesses map[cid.Cid][]byte
+	if len(candidates) > 0 && locks.ownerAddSeq.Load() != ownerAddSnap {
+		verifyTxn, err := p.c.db.NewTxn(true)
+		if err != nil {
+			return err
+		}
+		verifyCtx := InitContext(p.writeCtx, verifyTxn)
+		liveWitnesses, err = blockowner.FindOwnersExceptSorted(verifyCtx, p.systemstore, candidates, p.prunedOwners)
+		verifyTxn.Discard()
+		if err != nil {
+			return NewErrTruncateDeleteBlocks(err, candidates[0].CIDStr)
+		}
+	}
+
+	for _, b := range candidates {
+		if witnessKey, hasOwner := liveWitnesses[b.CID]; hasOwner {
+			if p.witnessOwners != nil && len(p.witnessOwners) < maxWitnessCacheEntries {
+				p.witnessOwners[b.CID] = witnessKey
+			}
+			continue
+		}
+		if err := p.blockstore.DeleteBlock(p.writeCtx, b.CID); err != nil {
+			return NewErrTruncateDeleteBlocks(err, b.CIDStr)
 		}
 	}
 
@@ -783,7 +882,7 @@ func (p *chunkPurger) resolveNonCompositeBlockDeletes() error {
 			}
 			continue
 		}
-		p.plan.blockCIDs = append(p.plan.blockCIDs, b.CID)
+		p.plan.nonCompositeBlockCIDs = append(p.plan.nonCompositeBlockCIDs, b)
 	}
 	return nil
 }
@@ -860,7 +959,7 @@ func (p *chunkPurger) planDeleteBlocks(
 			p.prunedOwners[string(ownerKey)] = struct{}{}
 		}
 		if isComposite || docID == "" {
-			p.plan.blockCIDs = append(p.plan.blockCIDs, blockCID)
+			p.plan.compositeBlockCIDs = append(p.plan.compositeBlockCIDs, blockCID)
 			return
 		}
 		p.nonComposites[blockCID] = cidStr
