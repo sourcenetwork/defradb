@@ -262,14 +262,16 @@ func TestPurgeByDocIDsPruneHistoryRemovesBlockWhenAllOwnersPurgedTogether(t *tes
 	}
 }
 
-// rootstoreRecorder records the keys read with Get and the prefixes iterated, including those
-// read through a transaction on the context.
+// rootstoreRecorder records the keys read with Get/Has and the iterators opened, including
+// those issued through a transaction on the context.
 type rootstoreRecorder struct {
 	corekv.TxnStore
 
-	mu       sync.Mutex
-	reads    [][]byte
-	prefixes [][]byte
+	mu        sync.Mutex
+	reads     [][]byte
+	hasChecks [][]byte
+	prefixes  [][]byte
+	starts    [][]byte
 }
 
 func (s *rootstoreRecorder) Get(ctx context.Context, key []byte) ([]byte, error) {
@@ -279,9 +281,17 @@ func (s *rootstoreRecorder) Get(ctx context.Context, key []byte) ([]byte, error)
 	return s.TxnStore.Get(ctx, key)
 }
 
+func (s *rootstoreRecorder) Has(ctx context.Context, key []byte) (bool, error) {
+	s.mu.Lock()
+	s.hasChecks = append(s.hasChecks, bytes.Clone(key))
+	s.mu.Unlock()
+	return s.TxnStore.Has(ctx, key)
+}
+
 func (s *rootstoreRecorder) Iterator(ctx context.Context, opts corekv.IterOptions) (corekv.Iterator, error) {
 	s.mu.Lock()
 	s.prefixes = append(s.prefixes, bytes.Clone(opts.Prefix))
+	s.starts = append(s.starts, bytes.Clone(opts.Start))
 	s.mu.Unlock()
 	return s.TxnStore.Iterator(ctx, opts)
 }
@@ -290,7 +300,9 @@ func (s *rootstoreRecorder) reset() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.reads = nil
+	s.hasChecks = nil
 	s.prefixes = nil
+	s.starts = nil
 }
 
 // blockReads counts Gets of blockCID's content.
@@ -306,13 +318,27 @@ func (s *rootstoreRecorder) blockReads(blockCID cid.Cid) int {
 	return n
 }
 
-// ownerScans counts iterators opened over blockCID's owner edges.
-func (s *rootstoreRecorder) ownerScans(blockCID cid.Cid) int {
+// blockOwnerIterators counts iterators opened over the systemstore block-owner namespace.
+func (s *rootstoreRecorder) blockOwnerIterators() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ownerNS := append([]byte(keys.DOC_ID_INDEX+"/"+keys.BLOCK_CID_TO_DOC_ID), '/')
+	var n int
+	for i := range s.prefixes {
+		if bytes.Contains(s.prefixes[i], ownerNS) || bytes.Contains(s.starts[i], ownerNS) {
+			n++
+		}
+	}
+	return n
+}
+
+// hasCount counts Has lookups whose key contains sub.
+func (s *rootstoreRecorder) hasCount(sub []byte) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var n int
-	for _, prefix := range s.prefixes {
-		if bytes.Contains(prefix, []byte(blockCID.String())) {
+	for _, key := range s.hasChecks {
+		if bytes.Contains(key, sub) {
 			n++
 		}
 	}
@@ -320,7 +346,8 @@ func (s *rootstoreRecorder) ownerScans(blockCID cid.Cid) int {
 }
 
 // TestPurgeByDocIDsPruneHistoryVisitsEachBlockOnce checks that purging a two-version document
-// reads and owner-checks each of its blocks once and deletes them all.
+// reads each of its blocks once, batches non-composite ownership checks into one iterator
+// (skipping composites), and deletes all blocks.
 func TestPurgeByDocIDsPruneHistoryVisitsEachBlockOnce(t *testing.T) {
 	ctx := context.Background()
 	rootstore, err := badger.NewDatastore("", badgerds.DefaultOptions("").WithInMemory(true))
@@ -360,8 +387,8 @@ func TestPurgeByDocIDsPruneHistoryVisitsEachBlockOnce(t *testing.T) {
 
 	for _, blockCID := range blockCIDs {
 		require.Equal(t, 1, recorder.blockReads(blockCID), "reads of %s", blockCID)
-		require.Equal(t, 1, recorder.ownerScans(blockCID), "owner scans of %s", blockCID)
 	}
+	require.Equal(t, 1, recorder.blockOwnerIterators(), "all non-composite owner checks must share one iterator")
 
 	bs := datastore.BlockstoreFrom(db.rootstore, db.blockStoreChunkSize)
 	for _, blockCID := range blockCIDs {
@@ -994,4 +1021,80 @@ func TestPurgeByDocIDsRemovesAllIndexedFieldKinds(t *testing.T) {
 		require.NoError(t, col.PurgeByDocIDs(ctx, ids, true))
 		require.Equal(t, 0, countIndexEntries(t, ctx, db, col), "stranded JSON index entries")
 	})
+}
+
+// TestPurgeByDocIDsPruneHistoryWitnessCacheAndInvalidation verifies that the cross-chunk
+// witness-owner cache uses point Has lookups for shared blocks across chunks, invalidates
+// cleanly when the cached witness is itself purged, and deletes the block once the final
+// owner is removed.
+func TestPurgeByDocIDsPruneHistoryWitnessCacheAndInvalidation(t *testing.T) {
+	ctx := context.Background()
+	rootstore, err := badger.NewDatastore("", badgerds.DefaultOptions("").WithInMemory(true))
+	require.NoError(t, err)
+	recorder := &rootstoreRecorder{TxnStore: rootstore}
+	adminInfo, err := acpDB.NewNACInfo(ctx, "", false)
+	require.NoError(t, err)
+	db, err := newDB(ctx, recorder, adminInfo)
+	require.NoError(t, err)
+	defer db.Close()
+
+	_, err = db.AddCollection(ctx, userDocIDTestSchema)
+	require.NoError(t, err)
+	col, err := db.GetCollectionByName(ctx, "User")
+	require.NoError(t, err)
+	concrete, ok := col.(*collection)
+	require.True(t, ok)
+
+	// Four documents all share the same "name":"Shared" field block and distinct ages.
+	docs := make([]*client.Document, 4)
+	for i := range docs {
+		doc, err := client.NewDocFromJSON(
+			ctx, fmt.Appendf(nil, `{"name":"Shared","age":%d}`, 10+i), col.Version(),
+		)
+		require.NoError(t, err)
+		require.NoError(t, col.AddDocument(ctx, doc))
+		docs[i] = doc
+	}
+	shared := sharedFieldBlock(t, ctx, db, docs[0].Head(), docs[1].Head())
+	bs := datastore.BlockstoreFrom(db.rootstore, db.blockStoreChunkSize)
+
+	witnesses := make(map[cid.Cid][]byte)
+
+	// Chunk 1: purge docs[0] -> populates witnessOwners[shared] with one of docs[1..3].
+	require.NoError(t, concrete.purgeChunkWithWitnesses(ctx, []client.DocID{docs[0].ID()}, true, witnesses))
+	requireBlockPresent(t, ctx, bs, shared, true)
+	cachedWitness, ok := witnesses[shared]
+	require.True(t, ok, "shared block must be cached after chunk 1")
+
+	// Pick one surviving doc that is NOT the cached witness for chunk 2 so the cache hits via Has.
+	var nonWitnessIdx, witnessIdx int
+	for i := 1; i < len(docs); i++ {
+		if bytes.HasSuffix(cachedWitness, []byte(docs[i].ID().String())) {
+			witnessIdx = i
+		} else {
+			nonWitnessIdx = i
+		}
+	}
+	require.NotZero(t, witnessIdx)
+	require.NotZero(t, nonWitnessIdx)
+
+	recorder.reset()
+	require.NoError(t, concrete.purgeChunkWithWitnesses(ctx, []client.DocID{docs[nonWitnessIdx].ID()}, true, witnesses))
+	requireBlockPresent(t, ctx, bs, shared, true)
+	require.Equal(t, 1, recorder.hasCount([]byte(shared.String())), "chunk 2 must verify witness via point Has")
+
+	// Chunk 3: purge the cached witness itself -> cache invalidates and discovers the remaining doc.
+	require.NoError(t, concrete.purgeChunkWithWitnesses(ctx, []client.DocID{docs[witnessIdx].ID()}, true, witnesses))
+	requireBlockPresent(t, ctx, bs, shared, true)
+	require.NotEqual(t, cachedWitness, witnesses[shared], "witness must update after old witness was purged")
+
+	// Chunk 4: purge the last remaining owner -> shared block must be deleted.
+	var lastIdx int
+	for i := 1; i < len(docs); i++ {
+		if i != witnessIdx && i != nonWitnessIdx {
+			lastIdx = i
+		}
+	}
+	require.NoError(t, concrete.purgeChunkWithWitnesses(ctx, []client.DocID{docs[lastIdx].ID()}, true, witnesses))
+	requireBlockPresent(t, ctx, bs, shared, false)
 }
