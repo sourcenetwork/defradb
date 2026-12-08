@@ -195,7 +195,7 @@ func (c *collection) applyDelete(
 	if err != nil {
 		return err
 	}
-	if err := id.SetBlockDocIDMapping(ctx, link.Cid, docID); err != nil {
+	if err := setBlockDocIDMappingWithPin(ctx, link.Cid, docID); err != nil {
 		return err
 	}
 	encryptionCIDs, err := appendEncryptionCID(nil, b)
@@ -203,7 +203,7 @@ func (c *collection) applyDelete(
 		return err
 	}
 	for _, encCID := range encryptionCIDs {
-		if err := id.SetBlockDocIDMapping(ctx, encCID, docID); err != nil {
+		if err := setBlockDocIDMappingWithPin(ctx, encCID, docID); err != nil {
 			return err
 		}
 	}
