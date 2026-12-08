@@ -248,3 +248,10 @@ func TestNewBadgerStoreClosesCleanlyWithOrphanGCDisabled(t *testing.T) {
 		t.Fatal("Close hung with the orphan sweep disabled")
 	}
 }
+
+func TestBuildBadgerOptionsPruneTuning(t *testing.T) {
+	opts := utils.NewOptions(options.NodeStore().SetPath("/tmp/test-badger").SetBadgerFileSize(1 << 20))
+	badgerOpts := buildBadgerOptions(opts.Path, opts)
+	require.True(t, badgerOpts.LmaxCompaction, "LmaxCompaction must be enabled to reclaim pruned tombstones")
+	require.Equal(t, 0.5, valueLogGCDiscardRatio, "value log GC discard ratio should match Badger's 0.5 recommendation")
+}
