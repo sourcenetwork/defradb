@@ -12,6 +12,7 @@ package datastore
 
 import (
 	"bytes"
+	"context"
 
 	"github.com/ipfs/go-cid"
 
@@ -119,6 +120,23 @@ func P2PBlockstoreFrom(rootstore corekv.TxnReaderWriter, chunkSize immutable.Opt
 
 func SystemstoreFrom(rootstore corekv.ReaderWriter) corekv.ReaderWriter {
 	return namespace.Wrap(rootstore, []byte{systemStoreKey})
+}
+
+// HasEncryptionBlocks reports whether the encryption-key store holds any entries.
+func HasEncryptionBlocks(ctx context.Context, rootstore corekv.Reader) (bool, error) {
+	iter, err := rootstore.Iterator(ctx, corekv.IterOptions{
+		Prefix:   []byte{encStoreKey},
+		KeysOnly: true,
+	})
+	if err != nil {
+		return false, err
+	}
+	hasNext, err := iter.Next()
+	closeErr := iter.Close()
+	if err != nil {
+		return false, err
+	}
+	return hasNext, closeErr
 }
 
 // HumanReadableKey converts a raw byte and representation of a key into a human redable format.

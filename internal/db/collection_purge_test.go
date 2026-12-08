@@ -23,12 +23,20 @@ import (
 
 	"github.com/sourcenetwork/corekv"
 	"github.com/sourcenetwork/corekv/badger"
+	"github.com/sourcenetwork/immutable"
 
+	"github.com/sourcenetwork/defradb/acp/identity"
 	"github.com/sourcenetwork/defradb/client"
+	"github.com/sourcenetwork/defradb/client/options"
+	"github.com/sourcenetwork/defradb/crypto"
 	"github.com/sourcenetwork/defradb/errors"
+	"github.com/sourcenetwork/defradb/event"
+	coreblock "github.com/sourcenetwork/defradb/internal/core/block"
 	"github.com/sourcenetwork/defradb/internal/datastore"
 	acpDB "github.com/sourcenetwork/defradb/internal/db/acp"
+	"github.com/sourcenetwork/defradb/internal/db/blockowner"
 	"github.com/sourcenetwork/defradb/internal/db/id"
+	acpIdentity "github.com/sourcenetwork/defradb/internal/identity"
 	"github.com/sourcenetwork/defradb/internal/keys"
 )
 
@@ -441,4 +449,195 @@ func TestPurgeByDocIDsCountsOnlyCommittedDeletions(t *testing.T) {
 	require.Equal(t, int64(0), db.stats.deleted.Load())
 	require.NoError(t, committed.Commit())
 	require.Equal(t, int64(1), db.stats.deleted.Load())
+}
+
+// TestPurgeByDocIDsPruneHistoryFastPathReadsOnlyComposite checks that pruning an unsigned,
+// unencrypted height-1 document with all fields known reads only its composite block and skips
+// reading its field blocks, while deleting all of them.
+func TestPurgeByDocIDsPruneHistoryFastPathReadsOnlyComposite(t *testing.T) {
+	ctx := context.Background()
+	rootstore, err := badger.NewDatastore("", badgerds.DefaultOptions("").WithInMemory(true))
+	require.NoError(t, err)
+	recorder := &rootstoreRecorder{TxnStore: rootstore}
+	adminInfo, err := acpDB.NewNACInfo(ctx, "", false)
+	require.NoError(t, err)
+	db, err := newDB(ctx, recorder, adminInfo)
+	require.NoError(t, err)
+	defer db.Close()
+
+	_, err = db.AddCollection(ctx, userDocIDTestSchema)
+	require.NoError(t, err)
+	col, err := db.GetCollectionByName(ctx, "User")
+	require.NoError(t, err)
+
+	doc, err := client.NewDocFromJSON(ctx, []byte(`{"name":"Alice","age":40}`), col.Version())
+	require.NoError(t, err)
+	require.NoError(t, col.AddDocument(ctx, doc))
+
+	composite := loadTestBlock(t, ctx, db, doc.Head())
+	require.Len(t, composite.Links, 2)
+
+	recorder.reset()
+	require.NoError(t, col.PurgeByDocIDs(ctx, []client.DocID{doc.ID()}, true))
+
+	require.Equal(t, 1, recorder.blockReads(doc.Head()), "composite block should be read once")
+	bs := datastore.BlockstoreFrom(db.rootstore, db.blockStoreChunkSize)
+	requireBlockPresent(t, ctx, bs, doc.Head(), false)
+	for _, link := range composite.Links {
+		require.Equal(t, 0, recorder.blockReads(link.Cid), "field block %s should not be read on fast path", link.Cid)
+		requireBlockPresent(t, ctx, bs, link.Cid, false)
+	}
+}
+
+// TestPurgeByDocIDsPruneHistoryRemovesSignatureBlocks reproduces the signature-leak case on
+// signed height-1 documents: every block and its signature block must be deleted from the
+// blockstore and the block-owner index.
+func TestPurgeByDocIDsPruneHistoryRemovesSignatureBlocks(t *testing.T) {
+	ident, err := identity.Generate(crypto.KeyTypeSecp256k1)
+	require.NoError(t, err)
+	ctx := coreblock.ContextWithEnabledSigning(
+		acpIdentity.WithContext(context.Background(), immutable.Some[identity.Identity](ident)),
+	)
+
+	db, err := newBadgerDB(ctx)
+	require.NoError(t, err)
+	defer db.Close()
+
+	_, err = db.AddCollection(ctx, userDocIDTestSchema)
+	require.NoError(t, err)
+	col, err := db.GetCollectionByName(ctx, "User")
+	require.NoError(t, err)
+
+	doc, err := client.NewDocFromJSON(ctx, []byte(`{"name":"John","age":30}`), col.Version())
+	require.NoError(t, err)
+	require.NoError(t, col.AddDocument(ctx, doc,
+		options.WithIdentity(options.AddDocument(), immutable.Some[identity.Identity](ident))))
+
+	composite := loadTestBlock(t, ctx, db, doc.Head())
+	require.NotNil(t, composite.Signature)
+	allCIDs := []cid.Cid{doc.Head(), composite.Signature.Cid}
+	for _, link := range composite.Links {
+		fieldBlock := loadTestBlock(t, ctx, db, link.Cid)
+		require.NotNil(t, fieldBlock.Signature)
+		allCIDs = append(allCIDs, link.Cid, fieldBlock.Signature.Cid)
+	}
+	require.Len(t, allCIDs, 6, "3 document blocks + 3 signature blocks")
+
+	require.NoError(t, col.PurgeByDocIDs(ctx, []client.DocID{doc.ID()}, true))
+
+	bs := datastore.BlockstoreFrom(db.rootstore, db.blockStoreChunkSize)
+	sys := datastore.SystemstoreFrom(db.rootstore)
+	for _, c := range allCIDs {
+		requireBlockPresent(t, ctx, bs, c, false)
+		owned, err := blockowner.HasOwners(ctx, sys, c)
+		require.NoError(t, err)
+		require.False(t, owned, "owner edge left for %s", c)
+	}
+}
+
+// TestPurgeByDocIDsPruneHistoryRemovesUnknownFieldBlocks reproduces the schema-skew leak case:
+// a document merged from a peer carrying a field the receiver's schema does not define stores
+// that field block without a headstore entry; purging must still delete the block and its owner.
+func TestPurgeByDocIDsPruneHistoryRemovesUnknownFieldBlocks(t *testing.T) {
+	ctx := context.Background()
+
+	sourceDB, err := newBadgerDB(ctx)
+	require.NoError(t, err)
+	defer sourceDB.Close()
+	targetDB, err := newBadgerDB(ctx)
+	require.NoError(t, err)
+	defer targetDB.Close()
+
+	_, err = sourceDB.AddCollection(ctx, userSchema)
+	require.NoError(t, err)
+	_, err = targetDB.AddCollection(ctx, userSchemaWithoutAge)
+	require.NoError(t, err)
+
+	sourceCol, err := sourceDB.GetCollectionByName(ctx, "User")
+	require.NoError(t, err)
+	targetCol, err := targetDB.GetCollectionByName(ctx, "User")
+	require.NoError(t, err)
+
+	sourceDoc, err := client.NewDocFromJSON(ctx, []byte(`{"name":"John","age":30}`), sourceCol.Version())
+	require.NoError(t, err)
+	require.NoError(t, sourceCol.AddDocument(ctx, sourceDoc))
+
+	composite := loadTestBlock(t, ctx, sourceDB, sourceDoc.Head())
+	allCIDs := []cid.Cid{sourceDoc.Head()}
+	var ageCID cid.Cid
+	for _, link := range composite.Links {
+		allCIDs = append(allCIDs, link.Cid)
+		if link.Name == "age" {
+			ageCID = link.Cid
+		}
+	}
+	require.True(t, ageCID.Defined())
+
+	copyDAGBlocks(t, ctx, sourceDB, targetDB, sourceDoc.Head())
+	targetConcrete, ok := targetCol.(*collection)
+	require.True(t, ok)
+	require.NoError(t, targetDB.executeMerge(ctx, targetConcrete, event.Merge{
+		DocID:        sourceDoc.ID().String(),
+		Cid:          sourceDoc.Head(),
+		CollectionID: targetCol.CollectionID(),
+	}))
+
+	bs := datastore.BlockstoreFrom(targetDB.rootstore, targetDB.blockStoreChunkSize)
+	sys := datastore.SystemstoreFrom(targetDB.rootstore)
+	requireBlockPresent(t, ctx, bs, ageCID, true)
+
+	require.NoError(t, targetCol.PurgeByDocIDs(ctx, []client.DocID{sourceDoc.ID()}, true))
+
+	for _, c := range allCIDs {
+		requireBlockPresent(t, ctx, bs, c, false)
+		owned, err := blockowner.HasOwners(ctx, sys, c)
+		require.NoError(t, err)
+		require.False(t, owned, "owner edge left for %s", c)
+	}
+}
+
+// TestPurgeByDocIDsPruneHistoryRemovesFieldEncryptedBlocks verifies that a height-1 document
+// with field-level encryption (where only the field block links to the encryption block, not
+// the composite) still cleans up the encryption block's owner edge on purge.
+func TestPurgeByDocIDsPruneHistoryRemovesFieldEncryptedBlocks(t *testing.T) {
+	ctx := context.Background()
+	db, err := newBadgerDB(ctx)
+	require.NoError(t, err)
+	defer db.Close()
+
+	_, err = db.AddCollection(ctx, userDocIDTestSchema)
+	require.NoError(t, err)
+	col, err := db.GetCollectionByName(ctx, "User")
+	require.NoError(t, err)
+
+	doc, err := client.NewDocFromJSON(ctx, []byte(`{"name":"Alice","age":40}`), col.Version())
+	require.NoError(t, err)
+	require.NoError(t, col.AddDocument(ctx, doc, options.AddDocument().SetEncryptedFields([]string{"age"})))
+
+	composite := loadTestBlock(t, ctx, db, doc.Head())
+	require.Nil(t, composite.Encryption, "field-level encryption must not attach to the composite")
+	allCIDs := []cid.Cid{doc.Head()}
+	var encCID cid.Cid
+	for _, link := range composite.Links {
+		allCIDs = append(allCIDs, link.Cid)
+		fb := loadTestBlock(t, ctx, db, link.Cid)
+		if fb.Encryption != nil {
+			encCID = fb.Encryption.Cid
+		}
+	}
+	require.True(t, encCID.Defined(), "encrypted field block must link to encryption CID")
+
+	require.NoError(t, col.PurgeByDocIDs(ctx, []client.DocID{doc.ID()}, true))
+
+	bs := datastore.BlockstoreFrom(db.rootstore, db.blockStoreChunkSize)
+	sys := datastore.SystemstoreFrom(db.rootstore)
+	for _, c := range allCIDs {
+		requireBlockPresent(t, ctx, bs, c, false)
+		owned, err := blockowner.HasOwners(ctx, sys, c)
+		require.NoError(t, err)
+		require.False(t, owned, "owner edge left for %s", c)
+	}
+	owned, err := blockowner.HasOwners(ctx, sys, encCID)
+	require.NoError(t, err)
+	require.False(t, owned, "encryption block owner edge must be deleted")
 }

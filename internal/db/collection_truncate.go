@@ -23,6 +23,7 @@ import (
 	"github.com/sourcenetwork/defradb/client"
 	"github.com/sourcenetwork/defradb/client/options"
 	"github.com/sourcenetwork/defradb/errors"
+	"github.com/sourcenetwork/defradb/internal/core"
 	coreblock "github.com/sourcenetwork/defradb/internal/core/block"
 	"github.com/sourcenetwork/defradb/internal/datastore"
 	"github.com/sourcenetwork/defradb/internal/db/action"
@@ -229,7 +230,7 @@ func (c *collection) hardDeleteDocKeysAndHeadstore(
 				// when the datastore read-locks are released.
 				if key.DocShortID != 0 {
 					if _, done := deletedDocIDs[key.DocShortID]; !done {
-						err = c.hardDeleteDocumentBlocks(ctx, systemstore, key.DocShortID, nil)
+						err = c.hardDeleteDocumentBlocks(ctx, systemstore, key.DocShortID, true, nil)
 						if err != nil {
 							return err
 						}
@@ -332,6 +333,7 @@ func (c *collection) hardDeleteDocumentBlocks(
 	ctx context.Context,
 	systemstore corekv.ReaderWriter,
 	docShortID uint64,
+	hasEncBlocks bool,
 	prunedOwners map[string]struct{},
 ) error {
 	headstore := datastore.NewMultistore(c.db.rootstore, c.db.lockSet, c.db.blockStoreChunkSize).Headstore()
@@ -395,10 +397,23 @@ func (c *collection) hardDeleteDocumentBlocks(
 			return err
 		}
 
-		skipWalk := writtenOnce && !hasMore
+		skipWalk := false
+		var prefetchedCID cid.Cid
+		var prefetchedLinks *coreblock.BlockLinks
+		if !hasEncBlocks && writtenOnce && !hasMore && len(keysToDelete) > 0 {
+			var err error
+			skipWalk, prefetchedCID, prefetchedLinks, err = c.checkFastDeleteBlocks(ctx, keysToDelete)
+			if err != nil {
+				return NewErrTruncateDeleteBlocks(err, prefetchedCID.String())
+			}
+		}
 
 		for _, key := range keysToDelete {
-			err = c.deleteBlocks(ctx, systemstore, docID, key.Cid, prunedOwners, visited, skipWalk)
+			var pre *coreblock.BlockLinks
+			if !skipWalk && prefetchedLinks != nil && key.Cid.Equals(prefetchedCID) {
+				pre = prefetchedLinks
+			}
+			err = c.deleteBlocks(ctx, systemstore, docID, key.Cid, prunedOwners, visited, skipWalk, pre)
 			if err != nil {
 				return NewErrTruncateDeleteBlocks(err, key.Cid.String())
 			}
@@ -474,7 +489,7 @@ func (c *collection) hardDeleteCollectionBlocks(
 			// the document blocks and their owner edges are deleted earlier in truncate (see the
 			// hardDeleteDocKeysAndHeadstore pass), so the collection-commit DAG walked here only
 			// re-encounters already-deleted document composites.
-			err = c.deleteBlocks(ctx, nil, "", key.Cid, nil, make(map[cid.Cid]struct{}), false)
+			err = c.deleteBlocks(ctx, nil, "", key.Cid, nil, make(map[cid.Cid]struct{}), false, nil)
 			if err != nil {
 				return NewErrTruncateDeleteBlocks(err, key.Cid.String())
 			}
@@ -496,6 +511,105 @@ func (c *collection) hardDeleteCollectionBlocks(
 	return nil
 }
 
+// checkFastDeleteBlocks verifies whether a height-1 document can safely delete its
+// headstore blocks without reading every field block. It reads only the single composite
+// block (via a read-only snapshot) and checks that:
+//   - there is a single composite head with no parent heads, no signature, and no encryption
+//   - the node holds no encryption blocks (field-level encryption only links on field blocks)
+//   - every link from the composite block is already present in the document's field heads
+//     (so unknown-field blocks from schema drift fall back to the full walk)
+//
+// When returning false after reading the composite block, it returns the decoded links so the
+// fallback walk does not need to read that block a second time.
+func (c *collection) checkFastDeleteBlocks(
+	ctx context.Context,
+	headKeys []keys.HeadstoreDocKey,
+) (bool, cid.Cid, *coreblock.BlockLinks, error) {
+	readTxn, err := c.db.NewTxn(true)
+	if err != nil {
+		return false, cid.Undef, nil, err
+	}
+	defer readTxn.Discard()
+	readCtx := InitContext(ctx, readTxn)
+	blockstore := datastore.BlockstoreFrom(c.db.rootstore, c.db.blockStoreChunkSize)
+	return checkFastDeleteBlocksWithStore(readCtx, blockstore, headKeys)
+}
+
+func checkFastDeleteBlocksWithStore(
+	readCtx context.Context,
+	blockstore datastore.Blockstore,
+	headKeys []keys.HeadstoreDocKey,
+) (bool, cid.Cid, *coreblock.BlockLinks, error) {
+	var compositeCID cid.Cid
+	compositeCount := 0
+	for _, k := range headKeys {
+		if k.FieldID == core.COMPOSITE_NAMESPACE {
+			compositeCID = k.Cid
+			compositeCount++
+		}
+	}
+	if compositeCount != 1 {
+		return false, cid.Undef, nil, nil
+	}
+
+	compLinks, isFound, err := getBlockLinks(readCtx, blockstore, compositeCID)
+	if err != nil {
+		return false, compositeCID, nil, err
+	}
+	if !isFound {
+		return false, compositeCID, nil, nil
+	}
+
+	if compLinks.IsField ||
+		len(compLinks.Heads) > 0 ||
+		compLinks.Signature.Defined() ||
+		compLinks.Encryption.Defined() {
+		return false, compositeCID, &compLinks, nil
+	}
+
+	if !allLinksInFieldHeads(compLinks.Links, headKeys) {
+		return false, compositeCID, &compLinks, nil
+	}
+
+	return true, compositeCID, &compLinks, nil
+}
+
+// allLinksInFieldHeads reports whether every CID in links matches a non-composite head key.
+func allLinksInFieldHeads(links []cid.Cid, headKeys []keys.HeadstoreDocKey) bool {
+	if len(links) == 0 {
+		return true
+	}
+	const linearThreshold = 16
+	if len(headKeys) <= linearThreshold {
+		for _, l := range links {
+			found := false
+			for _, k := range headKeys {
+				if k.FieldID != core.COMPOSITE_NAMESPACE && k.Cid.Equals(l) {
+					found = true
+					break
+				}
+			}
+			if !found {
+				return false
+			}
+		}
+		return true
+	}
+
+	fieldHeads := make(map[cid.Cid]struct{}, len(headKeys)-1)
+	for _, k := range headKeys {
+		if k.FieldID != core.COMPOSITE_NAMESPACE {
+			fieldHeads[k.Cid] = struct{}{}
+		}
+	}
+	for _, l := range links {
+		if _, ok := fieldHeads[l]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
 // deleteBlocks deletes the block of the given cid and all the blocks it links to, if
 // a block with this cid is found.
 //
@@ -506,7 +620,8 @@ func (c *collection) hardDeleteCollectionBlocks(
 // owner edge.
 //
 // With skipWalk the block is not read and its links are not followed: the caller passes every
-// block of the document itself.
+// block of the document itself. When prefetched is non-nil, it is reused as currentCid's decoded
+// links instead of reading currentCid from the blockstore again.
 func (c *collection) deleteBlocks(
 	ctx context.Context,
 	systemstore corekv.ReaderWriter,
@@ -515,6 +630,7 @@ func (c *collection) deleteBlocks(
 	prunedOwners map[string]struct{},
 	visited map[cid.Cid]struct{},
 	skipWalk bool,
+	prefetched *coreblock.BlockLinks,
 ) error {
 	visited[currentCid] = struct{}{}
 
@@ -574,22 +690,28 @@ func (c *collection) deleteBlocks(
 
 	type block struct {
 		id    cid.Cid
-		block *coreblock.Block
+		links *coreblock.BlockLinks
 	}
 
-	coreBlock, isFound, err := getBlock(readCtx, blockstore, currentCid)
-	if err != nil {
-		return err
-	}
-	if !isFound {
-		_, err := deleteBlockMapping(currentCid)
-		return err
+	var rootLinks coreblock.BlockLinks
+	if prefetched != nil {
+		rootLinks = *prefetched
+	} else {
+		var isFound bool
+		rootLinks, isFound, err = getBlockLinks(readCtx, blockstore, currentCid)
+		if err != nil {
+			return err
+		}
+		if !isFound {
+			_, err := deleteBlockMapping(currentCid)
+			return err
+		}
 	}
 
 	toDelete := []*block{
 		{
 			id:    currentCid,
-			block: coreBlock,
+			links: &rootLinks,
 		},
 	}
 
@@ -626,7 +748,7 @@ func (c *collection) deleteBlocks(
 		if isReversed {
 			// Missing blocks, field blocks, and encryption and signature links were handled on
 			// the forward pass.
-			if currentBlock.block != nil && !currentBlock.block.Delta.IsField() {
+			if currentBlock.links != nil && !currentBlock.links.IsField {
 				err := deleteBlock(currentBlock.id)
 				if err != nil {
 					return err
@@ -635,8 +757,8 @@ func (c *collection) deleteBlocks(
 			continue
 		}
 
-		if currentBlock.block == nil {
-			coreBlock, isFound, err := getBlock(readCtx, blockstore, currentBlock.id)
+		if currentBlock.links == nil {
+			links, isFound, err := getBlockLinks(readCtx, blockstore, currentBlock.id)
 			if err != nil {
 				return err
 			}
@@ -647,25 +769,25 @@ func (c *collection) deleteBlocks(
 				continue
 			}
 
-			currentBlock.block = coreBlock
+			currentBlock.links = &links
 		}
 
-		if currentBlock.block.Encryption != nil {
-			err := deleteBlock(currentBlock.block.Encryption.Cid)
+		if currentBlock.links.Encryption.Defined() {
+			err := deleteBlock(currentBlock.links.Encryption)
 			if err != nil {
 				return err
 			}
 		}
 
-		if currentBlock.block.Signature != nil {
-			err := deleteBlock(currentBlock.block.Signature.Cid)
+		if currentBlock.links.Signature.Defined() {
+			err := deleteBlock(currentBlock.links.Signature)
 			if err != nil {
 				return err
 			}
 		}
 
 		switch {
-		case currentBlock.block.Delta.IsField():
+		case currentBlock.links.IsField:
 			// If this block is a field block, we can delete it immediately after blocks such
 			// as encryption and signature are deleted.  Whilst it may have children, these
 			// children will be referenced by the composite commit, which will only be deleted
@@ -677,19 +799,41 @@ func (c *collection) deleteBlocks(
 			}
 
 		default:
-			for _, link := range currentBlock.block.AllLinks() {
-				if _, ok := visited[link.Cid]; ok {
+			for _, link := range currentBlock.links.AllLinks() {
+				if _, ok := visited[link]; ok {
 					continue
 				}
-				visited[link.Cid] = struct{}{}
+				visited[link] = struct{}{}
 				toDelete = append(toDelete, &block{
-					id: link.Cid,
+					id: link,
 				})
 			}
 		}
 	}
 
 	return nil
+}
+
+func getBlockLinks(
+	ctx context.Context,
+	blockstore datastore.Blockstore,
+	id cid.Cid,
+) (coreblock.BlockLinks, bool, error) {
+	rawBlock, err := blockstore.Get(ctx, id)
+	if errors.Is(err, ipld.ErrNotFound{}) {
+		// Another walk may already have deleted the block, so a missing block is skipped.
+		return coreblock.BlockLinks{}, false, nil
+	}
+	if err != nil {
+		return coreblock.BlockLinks{}, false, err
+	}
+
+	decoded, err := coreblock.ExtractLinks(rawBlock.RawData())
+	if err != nil {
+		return coreblock.BlockLinks{}, false, err
+	}
+
+	return decoded, true, nil
 }
 
 func getBlock(ctx context.Context, blockstore datastore.Blockstore, id cid.Cid) (*coreblock.Block, bool, error) {
