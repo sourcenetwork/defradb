@@ -259,7 +259,7 @@ func (p *P2P) syncDocumentAndMerge(
 		CollectionID: collectionID,
 	}
 
-	err = p.db.Merge(ctx, evt)
+	err = p.db.Merge(ctx, evt, nil)
 	if errors.Is(err, client.ErrRetentionRejected) {
 		p.skipDoc(skipRetentionAtMerge)
 		return nil

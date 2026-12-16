@@ -42,6 +42,10 @@ type mergeStats struct {
 	creates atomic.Int64
 	updates atomic.Int64
 
+	// mergedAfterRestore counts merges that committed only after their DAG was stored again
+	// because a block was missing. Each is also counted under creates or updates.
+	mergedAfterRestore atomic.Int64
+
 	// txnConflicts counts merge transactions abandoned for a conflict, whether or not a
 	// later attempt succeeded.
 	//
@@ -145,6 +149,18 @@ func (s *mergeStats) markRejected(err error) {
 	s.rejectedBelowFloor.Add(1)
 }
 
+// markOutcome records how a merge ended once it will not be tried again: a refusal under its
+// reason, a failure as a drop under its cause, and nothing for a merge that committed.
+func (s *mergeStats) markOutcome(err error) {
+	switch {
+	case err == nil:
+	case errors.Is(err, client.ErrRetentionRejected):
+		s.markRejected(err)
+	default:
+		s.markDropped(mergeDropReason(err))
+	}
+}
+
 // markCreateOrUpdate records whether a merge is creating the document or updating one that
 // already exists locally.
 func (s *mergeStats) markCreateOrUpdate(created bool) {
@@ -174,6 +190,7 @@ func (db *DB) reportMergeStats(ctx context.Context) {
 func (s *mergeStats) report() {
 	creates := s.creates.Swap(0)
 	updates := s.updates.Swap(0)
+	afterRestore := s.mergedAfterRestore.Swap(0)
 	conflicts := s.txnConflicts.Swap(0)
 	exhausted := s.chunkExhausted.Swap(0)
 	belowFloor := s.rejectedBelowFloor.Swap(0)
@@ -184,6 +201,7 @@ func (s *mergeStats) report() {
 		log.Info("merge stats",
 			corelog.Int64("creates", creates),
 			corelog.Int64("updates", updates),
+			corelog.Int64("mergedAfterRestore", afterRestore),
 			corelog.Int64("txnConflicts", conflicts),
 			corelog.Int64("chunkExhausted", exhausted),
 			corelog.Int64("rejectedBelowFloor", belowFloor),

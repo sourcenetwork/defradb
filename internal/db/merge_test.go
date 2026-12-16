@@ -148,7 +148,7 @@ func TestMerge_ConcurrentNewDocuments(t *testing.T) {
 	for _, mergeEvent := range events {
 		group.Go(func() {
 			<-start
-			errs <- db.Merge(ctx, mergeEvent)
+			errs <- db.Merge(ctx, mergeEvent, nil)
 		})
 	}
 	close(start)
@@ -184,7 +184,7 @@ func TestMerge_ZeroMaxRetriesStillAttempts(t *testing.T) {
 		DocID:        "missing",
 		Cid:          blocks.NewBlock(nil).Cid(),
 		CollectionID: col.CollectionID(),
-	})
+	}, nil)
 	require.ErrorContains(t, err, "failed to load block for merge")
 }
 
@@ -207,7 +207,7 @@ func TestMergeBatch_ZeroMaxRetriesStillAttempts(t *testing.T) {
 		DocID:        "missing",
 		Cid:          blocks.NewBlock(nil).Cid(),
 		CollectionID: col.CollectionID(),
-	}})
+	}}, nil)
 	require.ErrorContains(t, err, "failed to load block for merge")
 	require.Equal(t, []event.MergeOutcome{event.MergeDropped}, outcomes)
 }
@@ -371,7 +371,7 @@ func TestMerge_ExhaustedRetries_ReportsFailure(t *testing.T) {
 	docID, mergeEvent := stageUnmergedDoc(t, ctx, db, col)
 
 	conflict.failCommits.Store(math.MaxInt64)
-	err = db.Merge(ctx, mergeEvent)
+	err = db.Merge(ctx, mergeEvent, nil)
 	require.Error(t, err, "a merge that committed nothing must not report success")
 	require.ErrorContains(t, err, "maximum transaction")
 
@@ -396,7 +396,7 @@ func TestMergeBatch_ExhaustedRetries_ReportsNothingMerged(t *testing.T) {
 	docID, mergeEvent := stageUnmergedDoc(t, ctx, db, col)
 
 	conflict.failCommits.Store(math.MaxInt64)
-	outcomes, err := db.MergeBatchWithTxn(ctx, []event.Merge{mergeEvent})
+	outcomes, err := db.MergeBatchWithTxn(ctx, []event.Merge{mergeEvent}, nil)
 	require.Error(t, err)
 	require.Equal(t, []event.MergeOutcome{event.MergeDropped}, outcomes, "an event that committed nothing must not be reported as merged")
 
@@ -724,7 +724,7 @@ func TestMergeBatch_OneEventCannotMerge_OthersStillLand(t *testing.T) {
 	outcomes, err := db.MergeBatchWithTxn(ctx, []event.Merge{
 		{DocID: badDocID.String(), Cid: badInfo.link.Cid, CollectionID: col.CollectionID()},
 		{DocID: goodDocID.String(), Cid: goodInfo.link.Cid, CollectionID: col.CollectionID()},
-	})
+	}, nil)
 	require.ErrorContains(t, err, "could not find "+missingLink.Cid.String())
 	require.ErrorContains(t, err, badDocID.String())
 	require.Equal(t, []event.MergeOutcome{event.MergeDropped, event.MergeCommitted}, outcomes)
@@ -795,7 +795,7 @@ func TestMergeBatch_FailureInLaterChunk_ReportsFailureAgainstTheRightEvent(t *te
 		}
 	}
 
-	outcomes, err := db.MergeBatchWithTxn(ctx, events)
+	outcomes, err := db.MergeBatchWithTxn(ctx, events, nil)
 	require.ErrorContains(t, err, "could not find "+missingLink.Cid.String())
 
 	expected := make([]event.MergeOutcome, count)

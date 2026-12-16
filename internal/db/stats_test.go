@@ -183,7 +183,7 @@ func TestMergeStatsCountsCommittedMergeOnce(t *testing.T) {
 	outcomes, err := db.MergeBatchWithTxn(ctx, []event.Merge{
 		{DocID: goodDocID.String(), Cid: good.link.Cid, CollectionID: col.CollectionID()},
 		{DocID: badDocID.String(), Cid: bad.link.Cid, CollectionID: col.CollectionID()},
-	})
+	}, nil)
 	require.Error(t, err)
 	require.Equal(t, []event.MergeOutcome{event.MergeCommitted, event.MergeDropped}, outcomes)
 
@@ -212,7 +212,7 @@ func existingDocUpdates(ctx context.Context, t *testing.T, db *DB, col client.Co
 			DocID:        docID.String(),
 			Cid:          genesis.link.Cid,
 			CollectionID: col.CollectionID(),
-		}))
+		}, nil))
 
 		update, err := builder.generateCompositeUpdate(&lsys, map[string]any{"name": "renamed"}, genesis)
 		require.NoError(t, err)
@@ -250,7 +250,7 @@ func TestMergeStatsSingleDocumentExhaustion(t *testing.T) {
 	updates := existingDocUpdates(ctx, t, db, col, 1)
 
 	store.failCommits.Store(int64(db.txnAttempts()))
-	err = db.Merge(ctx, updates[0])
+	err = db.Merge(ctx, updates[0], nil)
 	require.ErrorIs(t, err, client.ErrMaxTxnRetries)
 	require.ErrorContains(t, err, "DocID: "+updates[0].DocID, "the error must name the document")
 	require.ErrorContains(t, err, "CID: "+updates[0].Cid.String(), "the error must name the commit")
@@ -316,7 +316,7 @@ func TestMergeStatsChunkExhaustion(t *testing.T) {
 			updates := existingDocUpdates(ctx, t, db, col, tc.documents)
 
 			store.failCommits.Store(tc.failCommits)
-			outcomes, err := db.MergeBatchWithTxn(ctx, updates)
+			outcomes, err := db.MergeBatchWithTxn(ctx, updates, nil)
 			if tc.wantMerged {
 				require.NoError(t, err)
 			} else {
@@ -367,7 +367,7 @@ func TestMergeStatsCollectionLookupCauses(t *testing.T) {
 		_, err = db.AddCollection(ctx, userSchema)
 		require.NoError(t, err)
 
-		require.ErrorIs(t, db.Merge(ctx, newMergeEvent(ctx, t, db, "not-a-collection")),
+		require.ErrorIs(t, db.Merge(ctx, newMergeEvent(ctx, t, db, "not-a-collection"), nil),
 			client.ErrCollectionNotFound)
 		require.Equal(t, map[string]int64{dropCollection: 1}, drainedDrops(db.stats))
 	})
@@ -395,14 +395,14 @@ func TestMergeStatsCollectionLookupCauses(t *testing.T) {
 	t.Run("a lookup that fails for any other reason", func(t *testing.T) {
 		db, evt := closedDB(t)
 
-		require.ErrorIs(t, db.Merge(context.Background(), evt), context.Canceled)
+		require.ErrorIs(t, db.Merge(context.Background(), evt, nil), context.Canceled)
 		require.Equal(t, map[string]int64{dropContext: 1}, drainedDrops(db.stats))
 	})
 
 	t.Run("a lookup that fails for any other reason, in a batch", func(t *testing.T) {
 		db, evt := closedDB(t)
 
-		outcomes, err := db.MergeBatchWithTxn(context.Background(), []event.Merge{evt})
+		outcomes, err := db.MergeBatchWithTxn(context.Background(), []event.Merge{evt}, nil)
 		require.ErrorIs(t, err, context.Canceled)
 		require.Equal(t, []event.MergeOutcome{event.MergeDropped}, outcomes)
 		require.Equal(t, map[string]int64{dropContext: 1}, drainedDrops(db.stats))

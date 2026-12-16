@@ -155,11 +155,19 @@ type DB interface {
 		opts ...options.Enumerable[options.GetCollectionsOptions],
 	) ([]client.Collection, error)
 	// Merge initiates a merge of the DAG and caches the resulting values into the datastore.
-	Merge(ctx context.Context, evt event.Merge) error
+	// If a block is missing and restore is not nil, restore stores the DAG again and the
+	// event is merged once more.
+	Merge(ctx context.Context, evt event.Merge, restore func(context.Context) error) error
 	// MergeBatchWithTxn merges events in bounded chunks. The returned slice is parallel
 	// to merges and reports each event's outcome; an event that did not commit is not
 	// stored and must not be relayed onward as merged. The error names every dropped event.
-	MergeBatchWithTxn(ctx context.Context, merges []event.Merge) ([]event.MergeOutcome, error)
+	// If a block is missing and restore is not nil, restore(ctx, i) stores the DAG of
+	// merges[i] again and that event is merged once more.
+	MergeBatchWithTxn(
+		ctx context.Context,
+		merges []event.Merge,
+		restore func(ctx context.Context, i int) error,
+	) ([]event.MergeOutcome, error)
 	// Events returns the event bus for the database.
 	Events() event.Bus
 	// RetryIntervals returns the replicator retry configuration.
@@ -979,7 +987,9 @@ func (p *P2P) processPushlogRequest(
 			for i, r := range results {
 				merges[i] = r.merge
 			}
-			outcomes, err := p.db.MergeBatchWithTxn(ctx, merges)
+			outcomes, err := p.db.MergeBatchWithTxn(ctx, merges, func(ctx context.Context, i int) error {
+				return p.storeDAG(ctx, results[i].car, results[i].root)
+			})
 			for _, outcome := range outcomes {
 				switch outcome {
 				case event.MergeCommitted:
@@ -1153,7 +1163,9 @@ func (p *P2P) processPushlogRequest(
 			Cid:          headCID,
 			CollectionID: req.CollectionID,
 		}
-		err = p.db.Merge(ctx, mergeEvt)
+		err = p.db.Merge(ctx, mergeEvt, func(ctx context.Context) error {
+			return p.storeDAG(ctx, carData, block)
+		})
 		if errors.Is(err, client.ErrRetentionRejected) {
 			p.skipDoc(skipRetentionAtMerge)
 			return nil
@@ -1192,10 +1204,25 @@ func (p *P2P) processPushlogRequest(
 	return err
 }
 
-// batchedDoc pairs a merge event with its raw block bytes for relay after batch commit.
+// storeDAG writes a document's DAG to the store: from its CAR when there is one, otherwise
+// by walking it from root. Blocks the store already holds are skipped, so storing a DAG
+// again writes back the blocks deleted since it was first stored.
+func (p *P2P) storeDAG(ctx context.Context, carData []byte, root *coreblock.Block) error {
+	if len(carData) > 0 {
+		_, err := p.importCAR(ctx, carData)
+		return err
+	}
+	return p.syncDAG(ctx, root)
+}
+
+// batchedDoc pairs a merge event with its raw block bytes for relay after batch commit, and
+// with what storeDAG needs to store the document's DAG again.
 type batchedDoc struct {
 	merge event.Merge
 	block []byte // raw composite block bytes; empty when doc was received via CAR
+	car   []byte // the CAR the DAG was stored from; empty when it was walked
+	// root is the head block, which the DAG is walked from when there is no CAR.
+	root *coreblock.Block
 }
 
 // processBatchedDocuments runs the per-document pre-storage checks (CID verification,
@@ -1380,6 +1407,8 @@ func (p *P2P) processBatchedDocuments(
 				CollectionID: req.CollectionID,
 			},
 			block: n.doc.Block, // empty when CAR was used; relay falls back to DAG sync
+			car:   n.car,
+			root:  n.block,
 		})
 	}
 
