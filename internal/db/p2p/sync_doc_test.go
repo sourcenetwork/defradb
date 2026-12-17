@@ -24,18 +24,19 @@ import (
 	"github.com/sourcenetwork/defradb/client"
 )
 
-// docSyncHost is connected to one peer, which answers a document sync at once with no documents.
-type docSyncHost struct {
+// answeringHost is connected to one peer, which answers every request at once with reply.
+type answeringHost struct {
 	client.Host
-	peer peer.ID
+	peer  peer.ID
+	reply any
 }
 
-func (h *docSyncHost) ActivePeers() ([]string, error) {
+func (h *answeringHost) ActivePeers() ([]string, error) {
 	return []string{"/ip4/127.0.0.1/tcp/9171/p2p/" + h.peer.String()}, nil
 }
 
-func (h *docSyncHost) PublishToTopic(context.Context, string, []byte, bool) (<-chan client.PubsubResponse, error) {
-	reply, err := cbor.Marshal(docSyncReply{Sender: h.peer.String()})
+func (h *answeringHost) PublishToTopic(context.Context, string, []byte, bool) (<-chan client.PubsubResponse, error) {
+	reply, err := cbor.Marshal(h.reply)
 	if err != nil {
 		return nil, err
 	}
@@ -44,18 +45,41 @@ func (h *docSyncHost) PublishToTopic(context.Context, string, []byte, bool) (<-c
 	return responses, nil
 }
 
-// A document sync returns once every connected peer has answered, rather than waiting out its
-// deadline and reporting a timeout.
-func TestSyncDocumentsReturnsOnceEveryPeerAnswers(t *testing.T) {
+// A sync returns once every connected peer has answered, even with nothing to sync, rather than
+// waiting out its deadline and reporting a timeout.
+func TestSyncReturnsOnceEveryPeerAnswers(t *testing.T) {
 	key, _, err := crypto.GenerateEd25519Key(rand.Reader)
 	require.NoError(t, err)
 	id, err := peer.IDFromPrivateKey(key)
 	require.NoError(t, err)
-	p := &P2P{host: &docSyncHost{peer: id}}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	_, err = p.syncDocuments(ctx, "collection", []string{"bae-00000000-0000-0000-0000-000000000000"})
+	for _, tc := range []struct {
+		name  string
+		reply any
+		sync  func(context.Context, *P2P) error
+	}{
+		{
+			name:  "documents",
+			reply: docSyncReply{Sender: id.String()},
+			sync: func(ctx context.Context, p *P2P) error {
+				_, err := p.syncDocuments(ctx, "collection", []string{"bae-00000000-0000-0000-0000-000000000000"})
+				return err
+			},
+		},
+		{
+			name:  "branchable collection",
+			reply: syncBranchableCollectionReply{Sender: id.String(), CollectionID: "collection"},
+			sync: func(ctx context.Context, p *P2P) error {
+				return p.syncBranchableCollection(ctx, "collection")
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &P2P{host: &answeringHost{peer: id, reply: tc.reply}}
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
 
-	require.NoError(t, err)
+			require.NoError(t, tc.sync(ctx, p))
+		})
+	}
 }
