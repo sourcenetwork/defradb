@@ -97,6 +97,9 @@ func (db *DB) mergeLocked(ctx context.Context, col *collection, evt event.Merge)
 // locks the event only for the merge, since restoring can fetch blocks over the network. The
 // merge runs even when restore fails, since a restore that stopped part way can still have
 // stored the block that was missing.
+//
+// There is no second restore, so the merge still fails if a purge deletes the block again before
+// the merge reads it.
 func (db *DB) restoreAndMerge(
 	ctx context.Context,
 	col *collection,

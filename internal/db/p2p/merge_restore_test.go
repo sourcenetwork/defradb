@@ -16,6 +16,7 @@ import (
 
 	"github.com/ipfs/go-cid"
 	ipld "github.com/ipfs/go-ipld-format"
+	cidlink "github.com/ipld/go-ipld-prime/linking/cid"
 	"github.com/stretchr/testify/require"
 
 	"github.com/sourcenetwork/corekv/blockstore"
@@ -124,6 +125,18 @@ func (s fetchingStore) Put(ctx context.Context, key string, content []byte) erro
 	return s.local.Put(ctx, key, content)
 }
 
+// newPurgingRig returns a rig whose database is a purgingDB, and whose host reads its own store
+// first and fetches what that does not hold from the rig's network.
+func newPurgingRig(t *testing.T) (*gateRig, *purgingDB) {
+	t.Helper()
+	r := newGateRig(t, nil)
+	db := &purgingDB{ingestDB: r.db}
+	r.p.db = db
+	local := blockstore.NewIPLDStore(datastore.P2PBlockstoreFrom(r.db.Rootstore(), immutable.None[int]()))
+	r.p.host = ipldHost{store: fetchingStore{local: local, network: blockstore.NewIPLDStore(r.network)}}
+	return r, db
+}
+
 // A document links a field block the store already holds for another document, so storing the
 // document's DAG skips that block, and a purge deletes it before the document merges. The
 // restore a push hands the merge stores the DAG again the way the push stored it: from the CAR,
@@ -137,11 +150,7 @@ func TestPushRestoresABlockPurgedBeforeTheMerge(t *testing.T) {
 			}
 			t.Run(pathName(single)+"/"+transport, func(t *testing.T) {
 				ctx := context.Background()
-				r := newGateRig(t, nil)
-				db := &purgingDB{ingestDB: r.db}
-				r.p.db = db
-				local := blockstore.NewIPLDStore(datastore.P2PBlockstoreFrom(r.db.Rootstore(), immutable.None[int]()))
-				r.p.host = ipldHost{store: fetchingStore{local: local, network: blockstore.NewIPLDStore(r.network)}}
+				r, db := newPurgingRig(t)
 
 				_, shared := fieldBlock(t, "name", client.NewNormalString("shared"))
 				_, head := compositeLinking(t, shared.Cid())
@@ -164,5 +173,58 @@ func TestPushRestoresABlockPurgedBeforeTheMerge(t *testing.T) {
 				require.Equal(t, int64(1), r.p.statMergedDocs.Load())
 			})
 		}
+	}
+}
+
+// An update arrives with its CAR, which leaves out its parent, and the store does not hold the
+// parent either. The restore fetches it over the network.
+func TestPushRestoresAParentMissingFromTheCAR(t *testing.T) {
+	for _, single := range []bool{true, false} {
+		t.Run(pathName(single), func(t *testing.T) {
+			r, db := newPurgingRig(t)
+			_, parent := compositeLinking(t)
+			require.NoError(t, r.network.Put(context.Background(), parent))
+			update, _ := compositeLinking(t)
+			update.Heads = []cidlink.Link{{Cid: parent.Cid()}}
+			head := encodeBlock(t, update)
+
+			require.NoError(t, r.push(t, single, protocol.DocumentInfo{
+				DocID: "doc",
+				CID:   head.Cid().Bytes(),
+				Block: head.RawData(),
+				CAR:   carWith(t, head.Cid(), head),
+			}))
+			require.Equal(t, 1, db.restores, "the merge must find the parent missing")
+			require.Equal(t, int64(1), r.p.statMergedDocs.Load())
+		})
+	}
+}
+
+// A sync skips a block the store already holds, and a purge deletes it before the merge. The
+// restore fetches it over the network.
+func TestSyncRestoresABlockPurgedBeforeTheMerge(t *testing.T) {
+	for name, syncAndMerge := range map[string]func(context.Context, *P2P, cid.Cid) error{
+		"document": func(ctx context.Context, p *P2P, head cid.Cid) error {
+			return p.syncDocumentAndMerge(ctx, "peer", "collection", "doc", head)
+		},
+		"collection": func(ctx context.Context, p *P2P, head cid.Cid) error {
+			return p.syncCollectionAndMerge(ctx, "peer", "collection", head)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			r, db := newPurgingRig(t)
+			_, shared := fieldBlock(t, "name", client.NewNormalString("shared"))
+			_, head := compositeLinking(t, shared.Cid())
+			require.NoError(t, r.network.Put(ctx, head))
+			require.NoError(t, r.network.Put(ctx, shared))
+			db.purge = func() {
+				require.NoError(t, r.db.Multistore().Blockstore().DeleteBlock(ctx, shared.Cid()))
+			}
+
+			require.NoError(t, syncAndMerge(ctx, r.p, head.Cid()))
+			require.Equal(t, 1, db.restores, "the merge must find the purged block missing")
+			require.Len(t, db.merged, 1)
+		})
 	}
 }

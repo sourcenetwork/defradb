@@ -38,8 +38,10 @@ func TestMergeRestoresAMissingBlock(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		height int64
-		// putBack is whether the restore writes the deleted block back.
+		// putBack is whether the restore writes the deleted block back, and deletedAgain
+		// whether the block is then deleted before the merge.
 		putBack          bool
+		deletedAgain     bool
 		want             event.MergeOutcome
 		wantDrops        map[string]int64
 		wantAfterRestore int64
@@ -58,6 +60,14 @@ func TestMergeRestoresAMissingBlock(t *testing.T) {
 			height:    101,
 			want:      event.MergeDropped,
 			wantDrops: map[string]int64{dropMissingBlock: 1},
+		},
+		{
+			name:         "restored and then deleted again",
+			height:       101,
+			putBack:      true,
+			deletedAgain: true,
+			want:         event.MergeDropped,
+			wantDrops:    map[string]int64{dropMissingBlock: 1},
 		},
 		{
 			name:         "restored and then refused",
@@ -108,7 +118,10 @@ func TestMergeRestoresAMissingBlock(t *testing.T) {
 					if !tc.putBack {
 						return errRestore
 					}
-					return store.Put(ctx, deleted)
+					if err := store.Put(ctx, deleted); err != nil || !tc.deletedAgain {
+						return err
+					}
+					return store.DeleteBlock(ctx, deleted.Cid())
 				}
 
 				// The batch also carries a document that merges on the first attempt, so the
@@ -132,7 +145,9 @@ func TestMergeRestoresAMissingBlock(t *testing.T) {
 				case tc.want == event.MergeDropped:
 					require.ErrorIs(t, err, ipld.ErrNotFound{})
 					require.ErrorContains(t, err, errMergeAfterRestore)
-					require.ErrorContains(t, err, errRestore.Error(), "why the restore failed is reported with the drop")
+					if !tc.putBack {
+						require.ErrorContains(t, err, errRestore.Error(), "why the restore failed is reported with the drop")
+					}
 					require.NotContains(t, err.Error(), "\n", "the drop is reported on one line")
 					if path == "batch" {
 						require.Equal(t, 1, strings.Count(err.Error(), errMergeEventDropped),

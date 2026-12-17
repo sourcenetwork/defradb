@@ -1204,13 +1204,15 @@ func (p *P2P) processPushlogRequest(
 	return err
 }
 
-// storeDAG writes a document's DAG to the store: from its CAR when there is one, otherwise
-// by walking it from root. Blocks the store already holds are skipped, so storing a DAG
-// again writes back the blocks deleted since it was first stored.
+// storeDAG writes a document's DAG to the store: the blocks of its CAR when there is one, then
+// the rest by walking the DAG from root, since a CAR leaves out the root's parents. Blocks the
+// store already holds are skipped, so storing a DAG again writes back the blocks deleted since
+// it was first stored.
 func (p *P2P) storeDAG(ctx context.Context, carData []byte, root *coreblock.Block) error {
 	if len(carData) > 0 {
-		_, err := p.importCAR(ctx, carData)
-		return err
+		if _, err := p.importCAR(ctx, carData); err != nil {
+			return err
+		}
 	}
 	return p.syncDAG(ctx, root)
 }
@@ -1221,7 +1223,7 @@ type batchedDoc struct {
 	merge event.Merge
 	block []byte // raw composite block bytes; empty when doc was received via CAR
 	car   []byte // the CAR the DAG was stored from; empty when it was walked
-	// root is the head block, which the DAG is walked from when there is no CAR.
+	// root is the head block, which the DAG is walked from.
 	root *coreblock.Block
 }
 

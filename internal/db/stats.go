@@ -197,7 +197,8 @@ func (s *mergeStats) report() {
 	noHeight := s.rejectedNoHeight.Swap(0)
 
 	// Nothing to report on an idle database, or one doing only local writes.
-	if creates != 0 || updates != 0 || conflicts != 0 || exhausted != 0 || belowFloor != 0 || noHeight != 0 {
+	if creates != 0 || updates != 0 || afterRestore != 0 || conflicts != 0 ||
+		exhausted != 0 || belowFloor != 0 || noHeight != 0 {
 		log.Info("merge stats",
 			corelog.Int64("creates", creates),
 			corelog.Int64("updates", updates),
