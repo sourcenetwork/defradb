@@ -145,11 +145,12 @@ func (p *P2P) waitAndHandleSyncBranchableCollectionResponse(
 	for len(pendingPeers) > 0 {
 		select {
 		case resp := <-pubSubRespChan:
-			senderID, err := p.handleSyncBranchableCollectionResponse(ctx, resp, collectionID, syncedHeads)
+			err := p.handleSyncBranchableCollectionResponse(ctx, resp, collectionID, syncedHeads)
 			if err != nil {
 				return err
 			}
-			delete(pendingPeers, senderID)
+			// A reply's Sender is set by the responder and can name any peer.
+			delete(pendingPeers, resp.From)
 
 		case <-ctx.Done():
 			if len(syncedHeads) == 0 {
@@ -164,21 +165,20 @@ func (p *P2P) waitAndHandleSyncBranchableCollectionResponse(
 
 // handleSyncBranchableCollectionResponse processes a single response from a peer.
 // It mutates the syncedHeads map to track which heads have been synced.
-// Returns the sender ID and any error encountered.
 func (p *P2P) handleSyncBranchableCollectionResponse(
 	ctx context.Context,
 	resp client.PubsubResponse,
 	collectionID string,
 	syncedHeads map[string]cid.Cid,
-) (string, error) {
+) error {
 	if resp.Err != nil {
-		return "", resp.Err
+		return resp.Err
 	}
 
 	var reply syncBranchableCollectionReply
 	if err := cbor.Unmarshal(resp.Data, &reply); err != nil {
 		log.ErrorE("Failed to unmarshal collection sync reply", err)
-		return "", err
+		return err
 	}
 
 	if reply.CollectionID != collectionID {
@@ -186,18 +186,18 @@ func (p *P2P) handleSyncBranchableCollectionResponse(
 			errors.New("collection ID mismatch",
 				errors.NewKV("Expected", collectionID),
 				errors.NewKV("Received", reply.CollectionID)))
-		return reply.Sender, nil
+		return nil
 	}
 
 	if len(reply.Heads) == 0 {
 		// Peer has no commits for this collection, not an error
-		return reply.Sender, nil
+		return nil
 	}
 
 	for _, headBytes := range reply.Heads {
 		_, colCid, err := cid.CidFromBytes(headBytes)
 		if err != nil {
-			return reply.Sender, err
+			return err
 		}
 
 		cidStr := colCid.String()
@@ -205,18 +205,18 @@ func (p *P2P) handleSyncBranchableCollectionResponse(
 			continue
 		}
 
-		err = p.syncCollectionAndMerge(ctx, reply.Sender, collectionID, colCid)
+		err = p.syncCollectionAndMerge(ctx, resp.From, collectionID, colCid)
 		if err != nil {
 			log.ErrorE("Failed to sync collection and merge", err,
 				corelog.String("CollectionID", collectionID),
 				corelog.String("Head", cidStr))
-			return reply.Sender, err
+			return err
 		}
 
 		syncedHeads[cidStr] = colCid
 	}
 
-	return reply.Sender, nil
+	return nil
 }
 
 // syncCollectionAndMerge synchronizes a branchable collection from a remote peer and publishes a merge event.

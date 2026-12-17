@@ -157,8 +157,9 @@ func (p *P2P) waitAndHandleDocSyncResponses(
 	for len(pendingPeers) > 0 {
 		select {
 		case resp := <-pubSubRespChan:
-			senderID := p.handleDocSyncResponse(ctx, resp, collectionID, requestedDocIDs, result)
-			delete(pendingPeers, senderID)
+			p.handleDocSyncResponse(ctx, resp, collectionID, requestedDocIDs, result)
+			// A reply's Sender is set by the responder and can name any peer.
+			delete(pendingPeers, resp.From)
 
 		case <-ctx.Done():
 			if len(result) == 0 {
@@ -173,23 +174,22 @@ func (p *P2P) waitAndHandleDocSyncResponses(
 
 // handleDocSyncResponse processes a single response from a peer.
 // It validates docIDs against the requested set and mutates the results map.
-// Returns the sender ID for peer tracking.
 func (p *P2P) handleDocSyncResponse(
 	ctx context.Context,
 	resp client.PubsubResponse,
 	collectionID string,
 	requestedDocIDs map[string]struct{},
 	results map[string][]cid.Cid,
-) string {
+) {
 	if resp.Err != nil {
 		log.ErrorE("Received error response from peer", resp.Err, corelog.String("PeerID", resp.From))
-		return resp.From
+		return
 	}
 
 	var reply docSyncReply
 	if err := cbor.Unmarshal(resp.Data, &reply); err != nil {
 		log.ErrorE("Failed to unmarshal doc sync reply", err)
-		return resp.From
+		return
 	}
 
 	for _, item := range reply.Results {
@@ -197,13 +197,11 @@ func (p *P2P) handleDocSyncResponse(
 			log.ErrorE("Received unrequested docID",
 				errors.New("docID not in request"),
 				corelog.String("DocID", item.DocID),
-				corelog.String("Sender", reply.Sender))
+				corelog.String("Sender", resp.From))
 			continue
 		}
-		p.handleDocSyncItem(ctx, item, reply.Sender, collectionID, results)
+		p.handleDocSyncItem(ctx, item, resp.From, collectionID, results)
 	}
-
-	return reply.Sender
 }
 
 // handleDocSyncItem handles a single document sync item from a peer response.
