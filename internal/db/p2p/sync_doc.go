@@ -20,6 +20,8 @@ import (
 	"github.com/ipfs/go-cid"
 	"github.com/ipld/go-ipld-prime/linking"
 	cidlink "github.com/ipld/go-ipld-prime/linking/cid"
+	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/multiformats/go-multiaddr"
 
 	"github.com/sourcenetwork/corelog"
 
@@ -103,9 +105,15 @@ func (p *P2P) syncDocuments(
 		return nil, ErrTimeoutDocSync
 	}
 
+	// A peer answers with its id, while ActivePeers reports full addresses, so
+	// key on the id or a response never clears the peer that sent it.
 	pendingPeers := make(map[string]struct{}, len(activePeers))
-	for _, peer := range activePeers {
-		pendingPeers[peer] = struct{}{}
+	for _, addr := range activePeers {
+		id, err := peerIDFromAddr(addr)
+		if err != nil {
+			return nil, err
+		}
+		pendingPeers[id] = struct{}{}
 	}
 
 	pubsubReq := &docSyncRequest{DocIDs: docIDs}
@@ -115,19 +123,21 @@ func (p *P2P) syncDocuments(
 		return nil, err
 	}
 
+	// The publisher forwards replies until its context ends, so end it when this sync returns.
+	var cancel context.CancelFunc
+	if _, hasDeadline := ctx.Deadline(); hasDeadline {
+		ctx, cancel = context.WithCancel(ctx)
+	} else {
+		ctx, cancel = context.WithTimeout(ctx, 5*time.Second)
+	}
+	defer cancel()
+
 	pubSubRespChan, err := p.host.PublishToTopic(ctx, docSyncTopic, data, true)
 	if err != nil {
 		return nil, err
 	}
 
-	waitCtx := ctx
-	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-		var cancel context.CancelFunc
-		waitCtx, cancel = context.WithTimeout(ctx, 5*time.Second)
-		defer cancel()
-	}
-
-	return p.waitAndHandleDocSyncResponses(waitCtx, collectionID, docIDs, pubSubRespChan, pendingPeers)
+	return p.waitAndHandleDocSyncResponses(ctx, collectionID, docIDs, pubSubRespChan, pendingPeers)
 }
 
 // waitAndHandleDocSyncResponses handles responses from multiple peers.
@@ -149,8 +159,9 @@ func (p *P2P) waitAndHandleDocSyncResponses(
 	for len(pendingPeers) > 0 {
 		select {
 		case resp := <-pubSubRespChan:
-			senderID := p.handleDocSyncResponse(ctx, resp, collectionID, requestedDocIDs, result)
-			delete(pendingPeers, senderID)
+			p.handleDocSyncResponse(ctx, resp, collectionID, requestedDocIDs, result)
+			// A reply's Sender is set by the responder and can name any peer.
+			delete(pendingPeers, resp.From)
 
 		case <-ctx.Done():
 			if len(result) == 0 {
@@ -165,23 +176,22 @@ func (p *P2P) waitAndHandleDocSyncResponses(
 
 // handleDocSyncResponse processes a single response from a peer.
 // It validates docIDs against the requested set and mutates the results map.
-// Returns the sender ID for peer tracking.
 func (p *P2P) handleDocSyncResponse(
 	ctx context.Context,
 	resp client.PubsubResponse,
 	collectionID string,
 	requestedDocIDs map[string]struct{},
 	results map[string][]cid.Cid,
-) string {
+) {
 	if resp.Err != nil {
 		log.ErrorE("Received error response from peer", resp.Err, corelog.String("PeerID", resp.From))
-		return resp.From
+		return
 	}
 
 	var reply docSyncReply
 	if err := cbor.Unmarshal(resp.Data, &reply); err != nil {
 		log.ErrorE("Failed to unmarshal doc sync reply", err)
-		return resp.From
+		return
 	}
 
 	for _, item := range reply.Results {
@@ -189,13 +199,11 @@ func (p *P2P) handleDocSyncResponse(
 			log.ErrorE("Received unrequested docID",
 				errors.New("docID not in request"),
 				corelog.String("DocID", item.DocID),
-				corelog.String("Sender", reply.Sender))
+				corelog.String("Sender", resp.From))
 			continue
 		}
-		p.handleDocSyncItem(ctx, item, reply.Sender, collectionID, results)
+		p.handleDocSyncItem(ctx, item, resp.From, collectionID, results)
 	}
-
-	return reply.Sender
 }
 
 // handleDocSyncItem handles a single document sync item from a peer response.
@@ -357,4 +365,17 @@ func (p *P2P) processDocSyncItem(docID string) (docSyncItem, error) {
 	}
 
 	return result, nil
+}
+
+// peerIDFromAddr returns the peer id carried by a multiaddr.
+func peerIDFromAddr(addr string) (string, error) {
+	maddr, err := multiaddr.NewMultiaddr(addr)
+	if err != nil {
+		return "", err
+	}
+	id, err := peer.IDFromP2PAddr(maddr)
+	if err != nil {
+		return "", err
+	}
+	return id.String(), nil
 }

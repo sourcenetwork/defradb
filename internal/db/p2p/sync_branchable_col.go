@@ -99,9 +99,15 @@ func (p *P2P) syncBranchableCollection(
 		return ErrTimeoutCollectionSync
 	}
 
+	// A peer answers with its id, while ActivePeers reports full addresses, so
+	// key on the id or a response never clears the peer that sent it.
 	pendingPeers := make(map[string]struct{}, len(activePeers))
-	for _, peer := range activePeers {
-		pendingPeers[peer] = struct{}{}
+	for _, addr := range activePeers {
+		id, err := peerIDFromAddr(addr)
+		if err != nil {
+			return err
+		}
+		pendingPeers[id] = struct{}{}
 	}
 
 	pubsubReq := &syncBranchableCollectionRequest{CollectionID: collectionID}
@@ -111,19 +117,21 @@ func (p *P2P) syncBranchableCollection(
 		return err
 	}
 
+	// The publisher forwards replies until its context ends, so end it when this sync returns.
+	var cancel context.CancelFunc
+	if _, hasDeadline := ctx.Deadline(); hasDeadline {
+		ctx, cancel = context.WithCancel(ctx)
+	} else {
+		ctx, cancel = context.WithTimeout(ctx, 5*time.Second)
+	}
+	defer cancel()
+
 	pubSubRespChan, err := p.host.PublishToTopic(ctx, syncBranchableCollectionTopic, data, true)
 	if err != nil {
 		return err
 	}
 
-	waitCtx := ctx
-	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-		var cancel context.CancelFunc
-		waitCtx, cancel = context.WithTimeout(ctx, 5*time.Second)
-		defer cancel()
-	}
-
-	return p.waitAndHandleSyncBranchableCollectionResponse(waitCtx, collectionID, pubSubRespChan, pendingPeers)
+	return p.waitAndHandleSyncBranchableCollectionResponse(ctx, collectionID, pubSubRespChan, pendingPeers)
 }
 
 // waitAndHandleSyncBranchableCollectionResponse handles responses from multiple peers.
@@ -139,11 +147,12 @@ func (p *P2P) waitAndHandleSyncBranchableCollectionResponse(
 	for len(pendingPeers) > 0 {
 		select {
 		case resp := <-pubSubRespChan:
-			senderID, err := p.handleSyncBranchableCollectionResponse(ctx, resp, collectionID, syncedHeads)
+			err := p.handleSyncBranchableCollectionResponse(ctx, resp, collectionID, syncedHeads)
 			if err != nil {
 				return err
 			}
-			delete(pendingPeers, senderID)
+			// A reply's Sender is set by the responder and can name any peer.
+			delete(pendingPeers, resp.From)
 
 		case <-ctx.Done():
 			if len(syncedHeads) == 0 {
@@ -158,21 +167,20 @@ func (p *P2P) waitAndHandleSyncBranchableCollectionResponse(
 
 // handleSyncBranchableCollectionResponse processes a single response from a peer.
 // It mutates the syncedHeads map to track which heads have been synced.
-// Returns the sender ID and any error encountered.
 func (p *P2P) handleSyncBranchableCollectionResponse(
 	ctx context.Context,
 	resp client.PubsubResponse,
 	collectionID string,
 	syncedHeads map[string]cid.Cid,
-) (string, error) {
+) error {
 	if resp.Err != nil {
-		return "", resp.Err
+		return resp.Err
 	}
 
 	var reply syncBranchableCollectionReply
 	if err := cbor.Unmarshal(resp.Data, &reply); err != nil {
 		log.ErrorE("Failed to unmarshal collection sync reply", err)
-		return "", err
+		return err
 	}
 
 	if reply.CollectionID != collectionID {
@@ -180,18 +188,18 @@ func (p *P2P) handleSyncBranchableCollectionResponse(
 			errors.New("collection ID mismatch",
 				errors.NewKV("Expected", collectionID),
 				errors.NewKV("Received", reply.CollectionID)))
-		return reply.Sender, nil
+		return nil
 	}
 
 	if len(reply.Heads) == 0 {
 		// Peer has no commits for this collection, not an error
-		return reply.Sender, nil
+		return nil
 	}
 
 	for _, headBytes := range reply.Heads {
 		_, colCid, err := cid.CidFromBytes(headBytes)
 		if err != nil {
-			return reply.Sender, err
+			return err
 		}
 
 		cidStr := colCid.String()
@@ -199,18 +207,18 @@ func (p *P2P) handleSyncBranchableCollectionResponse(
 			continue
 		}
 
-		err = p.syncCollectionAndMerge(ctx, reply.Sender, collectionID, colCid)
+		err = p.syncCollectionAndMerge(ctx, resp.From, collectionID, colCid)
 		if err != nil {
 			log.ErrorE("Failed to sync collection and merge", err,
 				corelog.String("CollectionID", collectionID),
 				corelog.String("Head", cidStr))
-			return reply.Sender, err
+			return err
 		}
 
 		syncedHeads[cidStr] = colCid
 	}
 
-	return reply.Sender, nil
+	return nil
 }
 
 // syncCollectionAndMerge synchronizes a branchable collection from a remote peer and publishes a merge event.
