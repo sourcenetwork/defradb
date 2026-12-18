@@ -232,7 +232,9 @@ func (p *P2P) syncCollectionAndMerge(
 		CollectionID: collectionID,
 	}
 
-	return p.db.Merge(ctx, evt)
+	return p.db.Merge(ctx, evt, func(ctx context.Context) error {
+		return p.syncCollectionDAG(ctx, head)
+	})
 }
 
 // syncCollectionDAG synchronizes the DAG for a specific branchable collection CID.

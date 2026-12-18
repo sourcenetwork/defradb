@@ -145,6 +145,7 @@ const (
 	errLoadComposites               string = "failed to load composites for merge"
 	errMergeComposites              string = "failed to merge composites"
 	errMergeEventDropped            string = "merge event dropped"
+	errMergeAfterRestore            string = "failed to merge after storing the DAG again"
 	errSyncIndexedDoc               string = "failed to sync indexed document after merge"
 	errLoadBlockForMerge            string = "failed to load block for merge"
 	errDecodeBlockForMerge          string = "failed to decode block for merge"
@@ -993,6 +994,15 @@ func NewErrMergeComposites(inner error, docID string) error {
 func NewErrMergeEventDropped(inner error, docID string, cid string) error {
 	return errors.Wrap(errMergeEventDropped, inner,
 		errors.NewKV("DocID", docID), errors.NewKV("CID", cid))
+}
+
+// NewErrMergeAfterRestore wraps the error of a merge retried after its DAG was stored again, and
+// adds why storing the DAG failed when it did.
+func NewErrMergeAfterRestore(inner error, restoreErr error) error {
+	if restoreErr == nil {
+		return errors.Wrap(errMergeAfterRestore, inner)
+	}
+	return errors.Wrap(errMergeAfterRestore, inner, errors.NewKV("RestoreError", restoreErr))
 }
 
 func NewErrSyncIndexedDoc(inner error, docID string) error {

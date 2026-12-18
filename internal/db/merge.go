@@ -19,6 +19,7 @@ import (
 	"sync"
 
 	"github.com/ipfs/go-cid"
+	ipld "github.com/ipfs/go-ipld-format"
 	"github.com/ipld/go-ipld-prime/linking"
 	cidlink "github.com/ipld/go-ipld-prime/linking/cid"
 
@@ -41,13 +42,31 @@ import (
 	"github.com/sourcenetwork/defradb/internal/utils"
 )
 
-func (db *DB) Merge(ctx context.Context, evt event.Merge) error {
+// Merge merges the DAG under the event's head, reading its blocks from the local store. If a
+// block is missing and restore is not nil, restore is called to store the DAG again and the
+// event is merged once more. The event is counted once, by how its last merge ended.
+func (db *DB) Merge(ctx context.Context, evt event.Merge, restore func(context.Context) error) error {
 	col, err := getCollectionFromCollectionID(ctx, db, evt.CollectionID)
 	if err != nil {
 		db.stats.markDropped(collectionDropReason(err))
 		return err
 	}
 
+	err = db.mergeLocked(ctx, col, evt)
+	if restore != nil && errors.Is(err, ipld.ErrNotFound{}) {
+		err = db.restoreAndMerge(ctx, col, evt, restore)
+	}
+	db.stats.markOutcome(err)
+	// Exhaustion reports only the last conflict, which does not say which document it was.
+	if errors.Is(err, client.ErrMaxTxnRetries) {
+		return NewErrMergeEventDropped(err, evt.DocID, evt.Cid.String())
+	}
+	return err
+}
+
+// mergeLocked merges one event with its document locked, or its collection when that is
+// branchable, retrying on transaction conflict.
+func (db *DB) mergeLocked(ctx context.Context, col *collection, evt event.Merge) error {
 	if col.Version().IsBranchable {
 		// As collection commits link to document composite commits, all events
 		// recieved for branchable collections must be processed serially else
@@ -61,26 +80,38 @@ func (db *DB) Merge(ctx context.Context, evt event.Merge) error {
 	}
 
 	// Conflicts occur when a user updates a document while a merge is in progress.
+	var err error
 	for i := 0; i < db.txnAttempts(); i++ {
 		err = db.executeMerge(ctx, col, evt)
-		if errors.Is(err, corekv.ErrTxnConflict) {
-			db.stats.txnConflicts.Add(1)
-			continue
-		}
-		if errors.Is(err, client.ErrRetentionRejected) {
-			db.stats.markRejected(err)
+		if !errors.Is(err, corekv.ErrTxnConflict) {
 			return err
 		}
-		if err != nil {
-			db.stats.markDropped(mergeDropReason(err))
-			return err
-		}
-		return nil
+		db.stats.txnConflicts.Add(1)
 	}
 	// A single event has no smaller write set to retry over, so exhaustion is a drop rather than
 	// a fallback into per-event isolation.
-	db.stats.markDropped(dropRetryExhausted)
-	return NewErrMergeEventDropped(client.NewErrMaxTxnRetries(err), evt.DocID, evt.Cid.String())
+	return client.NewErrMaxTxnRetries(err)
+}
+
+// restoreAndMerge stores the event's DAG again with restore and merges the event once more. It
+// locks the event only for the merge, since restoring can fetch blocks over the network. The
+// merge runs even when restore fails, since a restore that stopped part way can still have
+// stored the block that was missing.
+//
+// There is no second restore, so the merge still fails if a purge deletes the block again before
+// the merge reads it.
+func (db *DB) restoreAndMerge(
+	ctx context.Context,
+	col *collection,
+	evt event.Merge,
+	restore func(context.Context) error,
+) error {
+	restoreErr := restore(ctx)
+	if err := db.mergeLocked(ctx, col, evt); err != nil {
+		return NewErrMergeAfterRestore(err, restoreErr)
+	}
+	db.stats.mergedAfterRestore.Add(1)
+	return nil
 }
 
 // mergeChunkSize bounds how many events share a transaction. Badger re-sorts the
@@ -102,7 +133,7 @@ type mergeEntry struct {
 }
 
 // MergeBatchWithTxn merges events in chunks of at most mergeChunkSize. All per-key
-// locks are acquired upfront and held for the lifetime of the call, so callers must
+// locks are acquired upfront and held while the chunks merge, so callers must
 // ensure the merges are independent (different docIDs and collectionIDs).
 //
 // A chunk that fails, including one that holds a document the retention rule refuses, is
@@ -110,16 +141,49 @@ type mergeEntry struct {
 // it, a refused event is reported as rejected, and a chunk that exhausted its retry budget is
 // retried over a smaller write set.
 //
+// If an event's merge finds a block missing and restore is not nil, restore(ctx, i) is called
+// to store the DAG of merges[i] again once the locks are released, and that event is merged
+// once more. It is counted once, by how its last merge ended.
+//
 // The returned slice is parallel to merges and reports each event's outcome. An event that
 // did not commit is not stored, so callers must not relay it onward as merged. The error
 // names every dropped event and is nil when none was dropped.
-func (db *DB) MergeBatchWithTxn(ctx context.Context, merges []event.Merge) ([]event.MergeOutcome, error) {
-	outcomes := make([]event.MergeOutcome, len(merges))
+func (db *DB) MergeBatchWithTxn(
+	ctx context.Context,
+	merges []event.Merge,
+	restore func(ctx context.Context, i int) error,
+) ([]event.MergeOutcome, error) {
+	outcomes, missing, errs := db.mergeBatch(ctx, merges, restore != nil)
+	for _, e := range missing {
+		err := db.restoreAndMerge(ctx, e.col, e.evt, func(ctx context.Context) error {
+			return restore(ctx, e.index)
+		})
+		db.stats.markOutcome(err)
+		switch {
+		case err == nil:
+			outcomes[e.index] = event.MergeCommitted
+		case errors.Is(err, client.ErrRetentionRejected):
+			outcomes[e.index] = event.MergeRejected
+		default:
+			errs = append(errs, NewErrMergeEventDropped(err, e.evt.DocID, e.evt.Cid.String()))
+		}
+	}
+	return outcomes, errors.Join(errs...)
+}
+
+// mergeBatch merges the events under their locks, as MergeBatchWithTxn describes. When
+// holdMissing is set, an event whose merge finds a block missing is returned in missing
+// rather than dropped, and is neither counted nor named in errs.
+func (db *DB) mergeBatch(
+	ctx context.Context,
+	merges []event.Merge,
+	holdMissing bool,
+) (outcomes []event.MergeOutcome, missing []mergeEntry, errs []error) {
+	outcomes = make([]event.MergeOutcome, len(merges))
 	if len(merges) == 0 {
-		return outcomes, nil
+		return outcomes, nil, nil
 	}
 
-	var errs []error
 	entries := make([]mergeEntry, 0, len(merges))
 	for i, evt := range merges {
 		col, err := getCollectionFromCollectionID(ctx, db, evt.CollectionID)
@@ -202,6 +266,10 @@ func (db *DB) MergeBatchWithTxn(ctx context.Context, merges []event.Merge) ([]ev
 				outcomes[chunk[i].index] = event.MergeRejected
 				continue
 			}
+			if holdMissing && errors.Is(err, ipld.ErrNotFound{}) {
+				missing = append(missing, chunk[i])
+				continue
+			}
 			if err != nil {
 				errs = append(errs, NewErrMergeEventDropped(err, chunk[i].evt.DocID, chunk[i].evt.Cid.String()))
 				db.stats.markDropped(mergeDropReason(err))
@@ -212,7 +280,7 @@ func (db *DB) MergeBatchWithTxn(ctx context.Context, merges []event.Merge) ([]ev
 		}
 	}
 
-	return outcomes, errors.Join(errs...)
+	return outcomes, missing, errs
 }
 
 // txnAttempts is how many times to try a transaction before giving up, never fewer than

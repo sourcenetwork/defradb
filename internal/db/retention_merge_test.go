@@ -108,7 +108,7 @@ func TestMergeAppliesTheRetentionRule(t *testing.T) {
 			db, col := newRetentionDB(t, tc.rule, retentionLogSchema)
 			docID, evt := stageLog(t, db, col, tc.fields)
 
-			err := db.Merge(ctx, evt)
+			err := db.Merge(ctx, evt, nil)
 
 			if tc.wantErr == nil {
 				require.NoError(t, err)
@@ -143,7 +143,7 @@ func TestMergeBatchRejectsOnlyTheRefusedEvent(t *testing.T) {
 	oldID, oldEvt := stageLog(t, db, col, map[string]any{"blockNumber": 100, "address": "0xb"})
 	laterID, laterEvt := stageLog(t, db, col, map[string]any{"blockNumber": 150, "address": "0xc"})
 
-	outcomes, err := db.MergeBatchWithTxn(ctx, []event.Merge{newEvt, oldEvt, laterEvt})
+	outcomes, err := db.MergeBatchWithTxn(ctx, []event.Merge{newEvt, oldEvt, laterEvt}, nil)
 
 	require.NoError(t, err)
 	require.Equal(t, []event.MergeOutcome{event.MergeCommitted, event.MergeRejected, event.MergeCommitted}, outcomes)
@@ -167,7 +167,7 @@ func TestMergeAppliesADeleteBelowTheFloor(t *testing.T) {
 	require.NoError(t, err)
 	docID := client.NewDocIDV0(created.link.Cid)
 
-	err = db.Merge(ctx, event.Merge{DocID: docID.String(), Cid: deleted.link.Cid, CollectionID: col.CollectionID()})
+	err = db.Merge(ctx, event.Merge{DocID: docID.String(), Cid: deleted.link.Cid, CollectionID: col.CollectionID()}, nil)
 
 	require.NoError(t, err)
 	merged, err := datastore.P2PBlockstoreFrom(db.rootstore, immutable.None[int]()).IsMerged(ctx, deleted.link.Cid)

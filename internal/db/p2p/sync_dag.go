@@ -121,7 +121,8 @@ func (p *P2P) loadBlockLinks(
 		}
 
 		var encResults *encryption.Results
-		if current.IsEncrypted() {
+		// A node without an identity has no key service to ask.
+		if current.IsEncrypted() && p.kms != nil {
 			results, err := p.kms.GetKeys(ctx, *current.Encryption)
 			if err != nil {
 				return loaded, NewErrGetEncKeysForBlock(err)

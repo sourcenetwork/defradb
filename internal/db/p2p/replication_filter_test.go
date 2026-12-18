@@ -122,12 +122,16 @@ type ingestDB struct {
 
 func (d *ingestDB) Rootstore() corekv.TxnStore { return d.store }
 
-func (d *ingestDB) Merge(_ context.Context, evt event.Merge) error {
+func (d *ingestDB) Merge(_ context.Context, evt event.Merge, _ func(context.Context) error) error {
 	d.merged = append(d.merged, evt)
 	return d.mergeErr
 }
 
-func (d *ingestDB) MergeBatchWithTxn(_ context.Context, merges []event.Merge) ([]event.MergeOutcome, error) {
+func (d *ingestDB) MergeBatchWithTxn(
+	_ context.Context,
+	merges []event.Merge,
+	_ func(context.Context, int) error,
+) ([]event.MergeOutcome, error) {
 	outcomes := make([]event.MergeOutcome, len(merges))
 	for i, evt := range merges {
 		d.merged = append(d.merged, evt)
