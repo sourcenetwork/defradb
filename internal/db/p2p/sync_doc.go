@@ -123,19 +123,21 @@ func (p *P2P) syncDocuments(
 		return nil, err
 	}
 
+	// The publisher forwards replies until its context ends, so end it when this sync returns.
+	var cancel context.CancelFunc
+	if _, hasDeadline := ctx.Deadline(); hasDeadline {
+		ctx, cancel = context.WithCancel(ctx)
+	} else {
+		ctx, cancel = context.WithTimeout(ctx, 5*time.Second)
+	}
+	defer cancel()
+
 	pubSubRespChan, err := p.host.PublishToTopic(ctx, docSyncTopic, data, true)
 	if err != nil {
 		return nil, err
 	}
 
-	waitCtx := ctx
-	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-		var cancel context.CancelFunc
-		waitCtx, cancel = context.WithTimeout(ctx, 5*time.Second)
-		defer cancel()
-	}
-
-	return p.waitAndHandleDocSyncResponses(waitCtx, collectionID, docIDs, pubSubRespChan, pendingPeers)
+	return p.waitAndHandleDocSyncResponses(ctx, collectionID, docIDs, pubSubRespChan, pendingPeers)
 }
 
 // waitAndHandleDocSyncResponses handles responses from multiple peers.

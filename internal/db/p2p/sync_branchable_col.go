@@ -117,19 +117,21 @@ func (p *P2P) syncBranchableCollection(
 		return err
 	}
 
+	// The publisher forwards replies until its context ends, so end it when this sync returns.
+	var cancel context.CancelFunc
+	if _, hasDeadline := ctx.Deadline(); hasDeadline {
+		ctx, cancel = context.WithCancel(ctx)
+	} else {
+		ctx, cancel = context.WithTimeout(ctx, 5*time.Second)
+	}
+	defer cancel()
+
 	pubSubRespChan, err := p.host.PublishToTopic(ctx, syncBranchableCollectionTopic, data, true)
 	if err != nil {
 		return err
 	}
 
-	waitCtx := ctx
-	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-		var cancel context.CancelFunc
-		waitCtx, cancel = context.WithTimeout(ctx, 5*time.Second)
-		defer cancel()
-	}
-
-	return p.waitAndHandleSyncBranchableCollectionResponse(waitCtx, collectionID, pubSubRespChan, pendingPeers)
+	return p.waitAndHandleSyncBranchableCollectionResponse(ctx, collectionID, pubSubRespChan, pendingPeers)
 }
 
 // waitAndHandleSyncBranchableCollectionResponse handles responses from multiple peers.

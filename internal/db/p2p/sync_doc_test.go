@@ -30,11 +30,13 @@ type answer struct {
 	reply any
 }
 
-// answeringHost is connected to peers and answers every request at once with answers.
+// answeringHost is connected to peers and answers every request at once with answers. publishCtx
+// is the context of the last publish.
 type answeringHost struct {
 	client.Host
-	peers   []peer.ID
-	answers []answer
+	peers      []peer.ID
+	answers    []answer
+	publishCtx context.Context
 }
 
 func (h *answeringHost) ActivePeers() ([]string, error) {
@@ -45,7 +47,13 @@ func (h *answeringHost) ActivePeers() ([]string, error) {
 	return addrs, nil
 }
 
-func (h *answeringHost) PublishToTopic(context.Context, string, []byte, bool) (<-chan client.PubsubResponse, error) {
+func (h *answeringHost) PublishToTopic(
+	ctx context.Context,
+	_ string,
+	_ []byte,
+	_ bool,
+) (<-chan client.PubsubResponse, error) {
+	h.publishCtx = ctx
 	responses := make(chan client.PubsubResponse, len(h.answers))
 	for _, a := range h.answers {
 		reply, err := cbor.Marshal(a.reply)
@@ -124,5 +132,30 @@ func TestSyncPeerCannotAnswerForAnother(t *testing.T) {
 
 			require.ErrorIs(t, s.sync(ctx, &P2P{host: host}), s.timeout)
 		})
+	}
+}
+
+// A sync ends its publish when it returns, whether or not the caller set a deadline.
+func TestSyncEndsPublishOnReturn(t *testing.T) {
+	id := newPeerID(t)
+	callers := map[string]func() (context.Context, context.CancelFunc){
+		"caller deadline": func() (context.Context, context.CancelFunc) {
+			return context.WithTimeout(context.Background(), 2*time.Second)
+		},
+		"no caller deadline": func() (context.Context, context.CancelFunc) {
+			return context.WithCancel(context.Background())
+		},
+	}
+	for _, s := range syncs {
+		for name, caller := range callers {
+			t.Run(s.name+"/"+name, func(t *testing.T) {
+				host := &answeringHost{peers: []peer.ID{id}, answers: []answer{{id, s.reply(id)}}}
+				ctx, cancel := caller()
+				defer cancel()
+
+				require.NoError(t, s.sync(ctx, &P2P{host: host}))
+				require.ErrorIs(t, host.publishCtx.Err(), context.Canceled)
+			})
+		}
 	}
 }
